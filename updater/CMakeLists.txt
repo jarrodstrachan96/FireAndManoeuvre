@@ -1,11 +1,11 @@
-# GeneralsX @feature Jarrod Strachan 24/12/2026 FireAndManoeuvre.exe: brings the Windows game up to date, then starts it.
+# GeneralsX @feature Jarrod Strachan 24/12/2026 PlayFireAndManoeuvre.exe: brings the Windows game up to date, then starts it.
 # It stands alone (also as a project of its own), and has the C++ runtime inside, as it runs before the game's files are there.
 cmake_minimum_required(VERSION 3.25)
 project(FireAndManoeuvreUpdater CXX RC)
 
 add_executable(fam_updater WIN32 Updater.cpp UpdateList.h resource.h Updater.rc Updater.manifest)
 set_target_properties(fam_updater PROPERTIES
-    OUTPUT_NAME FireAndManoeuvre
+    OUTPUT_NAME PlayFireAndManoeuvre
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"

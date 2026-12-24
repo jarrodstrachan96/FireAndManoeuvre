@@ -15,7 +15,7 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Fire & Manoeuvre"
             VALUE "ProductName", "Fire & Manoeuvre"
-            VALUE "OriginalFilename", "FireAndManoeuvre.exe"
+            VALUE "OriginalFilename", "PlayFireAndManoeuvre.exe"
             VALUE "FileVersion", "1.0"
             VALUE "ProductVersion", "1.0"
         END

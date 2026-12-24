@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # GeneralsX @feature Jarrod Strachan 24/12/2026 Tries the Windows updater against a web server on this computer
-"""test_updater.py FireAndManoeuvre.exe [--through wine]
+"""test_updater.py PlayFireAndManoeuvre.exe [--through wine]
 
 --through runs it by another program (Wine, CrossOver), where files are not locked as on Windows; those tests are left out then.
 No game data is needed: the files are made up.
@@ -177,11 +177,11 @@ class Test:
 
         # The updater replaces itself while it runs
         own = self.program.read_bytes()
-        self.put(f, {'FireAndManoeuvre.exe': own})
-        four = {**three, 'FireAndManoeuvre.exe': own + b'\0' * 64}
+        self.put(f, {'PlayFireAndManoeuvre.exe': own})
+        four = {**three, 'PlayFireAndManoeuvre.exe': own + b'\0' * 64}
         s.offer('1.4', four)
-        self.check('it can replace itself', self.run(f, program=f / 'FireAndManoeuvre.exe') == UPDATED and self.same(f, four))
-        self.check('and the new one works', self.run(f, program=f / 'FireAndManoeuvre.exe') == UP_TO_DATE and self.tidy(f))
+        self.check('it can replace itself', self.run(f, program=f / 'PlayFireAndManoeuvre.exe') == UPDATED and self.same(f, four))
+        self.check('and the new one works', self.run(f, program=f / 'PlayFireAndManoeuvre.exe') == UP_TO_DATE and self.tidy(f))
 
         if not self.through:
             five = {**four, 'SDL3.dll': b'sdl five', 'a.dll': b'a', 'z.dll': b'z five'}
