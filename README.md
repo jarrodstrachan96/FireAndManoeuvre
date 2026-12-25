@@ -10,14 +10,12 @@ This place holds the Windows version and the files for its automatic updates.
 
 ## Installing on Windows
 
-*The first version has not been released yet. When it has, it will be on the [releases page](../../releases/latest).*
-
-1. Get `PlayFireAndManoeuvre.exe` from the latest release.
+1. Get [`PlayFireAndManoeuvre.exe`](../../releases/latest/download/PlayFireAndManoeuvre.exe) from the [latest release](../../releases/latest).
 2. Put it into the folder of your own Zero Hour installation, the one with `INIZH.big` in it.
 3. Start it there. It gets everything else, and from then on you always start the game with it.
 
 It needs 64-bit Windows 10 or later. All of the new graphics need a graphics card and driver with Vulkan 1.3; without that the
-game falls back to a plainer picture through Direct3D.
+game falls back to a plainer picture through Direct3D, and tells you so.
 
 Windows may say that it does not know the program, as it is not signed.
 
