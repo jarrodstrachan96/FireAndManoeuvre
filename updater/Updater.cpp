@@ -25,6 +25,9 @@
 //   --folder <path>     the game's folder, if not this program's own
 //   --no-start          only bring up to date; the exit code says what happened (see Result)
 //   --quiet             never show a window
+//   --crash <...>       used by a game that has just crashed (see Report.h)
+//
+// It stays while the game runs, asleep, and looks at how that ended: if it was badly, there is a report to hand on.
 
 #ifndef UNICODE
 #define UNICODE
@@ -47,6 +50,7 @@
 #include <thread>
 #include <vector>
 
+#include "Report.h"
 #include "UpdateList.h"
 #include "resource.h"
 
@@ -67,7 +71,7 @@ enum Phase { Looking, Fetching, Swapping, Over };
 struct Options
 {
 	std::wstring source = kSource, folder;
-	std::vector<std::wstring> forGame;
+	std::vector<std::wstring> forGame, crash;
 	bool start = true, quiet = false, installOnly = false;
 };
 
@@ -426,6 +430,19 @@ struct Swap
 		return !keep.empty();
 	}
 
+	// Without the journal the new files count. Something else may be looking at it just then (a virus scanner).
+	static bool close()
+	{
+		const std::wstring journal = work(L"swap.txt");
+		for (int go = 0; go < 20; ++go)
+		{
+			if (DeleteFileW(journal.c_str()) || !exists(journal) || MoveFileExW(journal.c_str(), work(L"swap.done").c_str(), MOVEFILE_REPLACE_EXISTING))
+				return true;
+			Sleep(250);
+		}
+		return false;
+	}
+
 	// Puts everything back as it was
 	bool undo() const
 	{
@@ -441,9 +458,7 @@ struct Swap
 			else if (exists(to) && !DeleteFileW(to.c_str()))
 				ok = false, note(windowsError(("cannot take away " + files[i].second).c_str()));
 		}
-		if (ok)
-			DeleteFileW(work(L"swap.txt").c_str());
-		return ok;
+		return ok && close();
 	}
 };
 
@@ -465,6 +480,7 @@ void removeFilesIn(const std::wstring &folder)
 // Files that earlier updates replaced. (This program itself can only go once it no longer runs, so at the next start.)
 void removeLeftovers()
 {
+	DeleteFileW(work(L"swap.done").c_str());
 	std::vector<std::wstring> found;
 	WIN32_FIND_DATAW d;
 	HANDLE h = FindFirstFileW(work(L"old-*").c_str(), &d);
@@ -529,6 +545,21 @@ std::wstring quoted(const std::wstring &a)
 	return out + L"\"";
 }
 
+// A copy that is on the disk, not only on its way there: after a power cut it would be taken for good
+bool copyWhole(const std::wstring &from, const std::wstring &to)
+{
+	if (!CopyFileW(from.c_str(), to.c_str(), FALSE))
+		return false;
+	HANDLE f = CreateFileW(to.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (f == INVALID_HANDLE_VALUE)
+		return false;
+	const bool ok = FlushFileBuffers(f) != FALSE;
+	const DWORD code = GetLastError();
+	CloseHandle(f);
+	SetLastError(code);
+	return ok;
+}
+
 // Asks Windows for the right to write here (a game below "Program Files"), and does the update with that
 int updateWithMoreRights()
 {
@@ -552,7 +583,7 @@ int updateWithMoreRights()
 	DWORD code = Failed;
 	GetExitCodeProcess(x.hProcess, &code);
 	CloseHandle(x.hProcess);
-	return static_cast<int>(code);
+	return code == NotAGameFolder ? failed("the game's folder cannot be reached with more rights") : static_cast<int>(code);
 }
 
 bool fetchFile(const Web &web, const File &f, std::string &why)
@@ -719,6 +750,10 @@ int bringUpToDate()
 	if (!g_phase.compare_exchange_strong(expected, Swapping))
 		return Skipped;
 	say(L"Putting version " + wide(want.version) + L" in place");
+	// (this program last: it is the one that puts things right if it is broken off)
+	wchar_t self[MAX_PATH] = {};
+	GetModuleFileNameW(nullptr, self, MAX_PATH);
+	std::stable_partition(change.begin(), change.end(), [&](const File *f) { return _wcsicmp(at(f->path).c_str(), self) != 0; });
 	Swap swap;
 	swap.keep = L"old-" + std::to_wstring(GetTickCount64());
 	for (const File *f : change)
@@ -730,11 +765,12 @@ int bringUpToDate()
 	bool ok = true;
 	for (size_t i = 0; ok && i < swap.files.size(); ++i)
 	{
-		const std::wstring to = at(swap.files[i].second);
-		if (swap.files[i].first && !MoveFileExW(to.c_str(), swap.kept(i).c_str(), MOVEFILE_WRITE_THROUGH))
+		const std::wstring to = at(swap.files[i].second), beside = work(L"next");
+		if (i < change.size() && (!makeFolders(to) || !copyWhole(work(L"new\\" + wide(change[i]->hash)), beside)))
 			ok = false;
-		else if (i < change.size()
-			&& (!makeFolders(to) || !CopyFileW(work(L"new\\" + wide(change[i]->hash)).c_str(), to.c_str(), TRUE)))
+		else if (swap.files[i].first && !MoveFileExW(to.c_str(), swap.kept(i).c_str(), MOVEFILE_WRITE_THROUGH))
+			ok = false;
+		else if (i < change.size() && !MoveFileExW(beside.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH))
 			ok = false;
 		if (!ok)
 			why = windowsError(("cannot replace " + swap.files[i].second).c_str());
@@ -742,10 +778,15 @@ int bringUpToDate()
 	ok = ok && (writeFile(listFile, text) || (why = windowsError("cannot write"), false));
 	if (!ok)
 	{
+		DeleteFileW(work(L"next").c_str());
 		swap.undo();
 		return failed(why);
 	}
-	DeleteFileW(work(L"swap.txt").c_str()); // from here on the new version counts
+	if (!Swap::close()) // from here on the new version counts
+	{
+		note("Something holds on to swap.txt; the files are put back at the next start, and fetched again");
+		return Updated;
+	}
 
 	// A file that was there but not from us (another add-on, or put there by hand) is kept
 	for (size_t i = 0; i < swap.files.size(); ++i)
@@ -944,7 +985,7 @@ HWND makeWindow(HINSTANCE program)
 
 //---- start -------------------------------------------------------------------------------------------------------------------
 
-bool startGame()
+bool startGame(HANDLE &running)
 {
 	std::string text, why;
 	List have;
@@ -957,8 +998,39 @@ bool startGame()
 	STARTUPINFOW s = {};
 	s.cb = sizeof(s);
 	PROCESS_INFORMATION p = {};
+	if (!exists(game))
+	{
+		note("The game is not there yet");
+		if (!g_options.quiet)
+		{
+			const std::lock_guard<std::mutex> hold(g_textLock);
+			MessageBoxW(nullptr, (L"Fire & Manoeuvre could not be fetched yet. Check that this computer is on the internet, and start this again.\n\n" +
+				g_why).c_str(), kTitle, MB_OK | MB_ICONINFORMATION);
+		}
+		return false;
+	}
 	if (!CreateProcessW(game.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, g_options.folder.c_str(), &s, &p))
 	{
+		// (set to "Run as administrator": only this way does Windows ask for that)
+		if (GetLastError() == ERROR_ELEVATION_REQUIRED)
+		{
+			std::wstring args;
+			for (const std::wstring &a : g_options.forGame)
+				args += L" " + quoted(a);
+			SHELLEXECUTEINFOW x = {};
+			x.cbSize = sizeof(x);
+			x.fMask = SEE_MASK_NOCLOSEPROCESS;
+			x.lpVerb = L"runas";
+			x.lpFile = game.c_str();
+			x.lpParameters = args.c_str();
+			x.lpDirectory = g_options.folder.c_str();
+			x.nShow = SW_SHOWNORMAL;
+			if (ShellExecuteExW(&x))
+			{
+				running = x.hProcess;
+				return true;
+			}
+		}
 		const std::string reason = windowsError("the game does not start");
 		note(reason);
 		if (!g_options.quiet)
@@ -967,7 +1039,7 @@ bool startGame()
 	}
 	AllowSetForegroundWindow(p.dwProcessId);
 	CloseHandle(p.hThread);
-	CloseHandle(p.hProcess);
+	running = p.hProcess;
 	return true;
 }
 
@@ -986,6 +1058,8 @@ void readOptions()
 			g_options.start = false;
 		else if (o == L"--quiet")
 			g_options.quiet = true;
+		else if (o == L"--crash" && i == 1 && count == 7)
+			g_options.crash.assign(a + 2, a + count), i = count;
 		else if (o == L"--install-only")
 			g_options.installOnly = true, g_options.start = false;
 		else
@@ -1027,6 +1101,11 @@ void openLog()
 int WINAPI wWinMain(HINSTANCE program, HINSTANCE, PWSTR, int)
 {
 	readOptions();
+	wchar_t silent[4];
+	if (GetEnvironmentVariableW(L"FAM_REPORT_QUIET", silent, 4) == 1) // (for tests)
+		g_options.quiet = true;
+	if (!g_options.crash.empty())
+		return FamReport::crashed(g_options.crash, g_options.folder, g_options.quiet);
 	openLog();
 	HANDLE one = nullptr;
 	if (!g_options.installOnly)
@@ -1054,6 +1133,7 @@ int WINAPI wWinMain(HINSTANCE program, HINSTANCE, PWSTR, int)
 	ShowWindow(g_window, SW_HIDE);
 
 	int result = g_result.load();
+	HANDLE running = nullptr;
 	if (result == NotAGameFolder)
 	{
 		note("This is not the game's folder");
@@ -1063,11 +1143,20 @@ int WINAPI wWinMain(HINSTANCE program, HINSTANCE, PWSTR, int)
 				L"It then gets Fire & Manoeuvre and keeps it up to date.",
 				kTitle, MB_OK | MB_ICONINFORMATION);
 	}
-	else if (g_options.start && !startGame())
+	else if (g_options.start && !startGame(running))
 		result = Failed;
 	if (g_log != nullptr)
 		std::fflush(g_log);
 	// (a fetch that was left off may still wait for its server; there is nothing of it to tidy up)
 	worker.detach();
+	if (running != nullptr)
+	{
+		if (one != nullptr)
+			CloseHandle(one); // (whoever starts this again meanwhile is told by the game that it runs)
+		if (g_log != nullptr)
+			std::fclose(g_log), g_log = nullptr;
+		if (DWORD code = 0; FamReport::endedBadly(running, code))
+			FamReport::afterwards(code, g_options.folder, g_options.quiet);
+	}
 	ExitProcess(static_cast<UINT>(result));
 }

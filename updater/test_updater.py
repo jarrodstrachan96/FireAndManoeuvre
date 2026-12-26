@@ -105,7 +105,7 @@ class Test:
 
     def tidy(self, folder):
         w = folder / 'FamUpdate'
-        return not (w / 'swap.txt').exists() and not (w / 'new').exists() and not list(w.glob('old-*'))
+        return not (w / 'swap.txt').exists() and not (w / 'new').exists() and not (w / 'next').exists() and not list(w.glob('old-*'))
 
     def everything(self):
         s = self.server
@@ -192,6 +192,27 @@ class Test:
             with open(f / 'FireAndManoeuvreZH.exe', 'rb'):
                 self.check('nothing is changed while the game runs', self.run(f) == RUNNING and self.same(f, four))
             self.check('afterwards it is', self.run(f) == UPDATED and self.same(f, five))
+
+            # A virus scanner that looks at the journal just when it is to go
+            held = {**five, 'a.dll': b'a held'}
+            s.offer('1.5.1', held)
+            journal, seen = f / 'FamUpdate/swap.txt', []
+
+            def hold():
+                for _ in range(20000):
+                    try:
+                        with open(journal, 'rb'):
+                            seen.append(1)
+                            threading.Event().wait(1.5)
+                            return
+                    except OSError:
+                        threading.Event().wait(0.001)
+            other = threading.Thread(target=hold)
+            other.start()
+            code = self.run(f)
+            other.join()
+            self.check('a journal that something holds on to for a moment does no harm', code == UPDATED and seen and self.same(f, held) and self.tidy(f))
+            five = held
 
             shell = pathlib.Path(os.environ['SystemRoot'], 'System32', 'cmd.exe').read_bytes()
             six = {**five, 'FireAndManoeuvreZH.exe': shell}
