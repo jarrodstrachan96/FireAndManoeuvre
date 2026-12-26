@@ -1,0 +1,97 @@
+name: Test Package (Windows)
+
+# GeneralsX @build Jarrod Strachan 24/12/2026 Tries what "Build Windows" made: complete, installed by the updater, and able to start
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Number of the Build Windows run (empty: the last good one)"
+        type: string
+        default: ""
+  push:
+    paths:
+      - "scripts/qa/updater/test_package.py"
+      - ".github/workflows/test-package-windows.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: test-package-windows
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            scripts/qa/updater
+            scripts/tooling/release
+
+      - name: Get the package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          $run = $env:RUN
+          if (-not $run) { $run = gh run list --repo $env:GITHUB_REPOSITORY --workflow build-windows.yml --status success --limit 1 --json databaseId -q '.[0].databaseId' }
+          if (-not $run) { throw "there is no good build yet" }
+          Write-Host "build $run"
+          $id = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run/artifacts" -q '.artifacts[] | select(.name == "windows-x64-FireAndManoeuvreZH.zip") | .id' | Select-Object -First 1
+          if (-not $id) { gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$run/artifacts" -q '.artifacts[].name'; throw "no package in that run" }
+          curl.exe -sSL -H "Authorization: Bearer $env:GH_TOKEN" -o package.zip "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip"
+          Get-Item package.zip | Format-List Name, Length
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-bincache
+          key: vcpkg-scene-v1-windows-2022
+
+      # GeneralsX @build Jarrod Strachan 25/12/2026 What the game says to someone whose computer has no Vulkan
+      - name: Start it without Vulkan
+        shell: pwsh
+        run: |
+          python scripts/qa/updater/test_package.py package.zip pictures without-vulkan
+          exit $LASTEXITCODE
+
+      # (a computer with a graphics card has it from the card's driver)
+      - name: Vulkan loader
+        shell: pwsh
+        env:
+          VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/vcpkg-bincache,readwrite"
+        run: |
+          New-Item -ItemType Directory -Force vcpkg-bincache | Out-Null
+          cd $env:VCPKG_INSTALLATION_ROOT
+          .\vcpkg.exe install vulkan-loader --triplet x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "no Vulkan loader" }
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin/vulkan-1.dll" "$env:SystemRoot/System32/" -Force
+
+      - name: Software Vulkan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo pal1000/mesa-dist-win --pattern "mesa3d-*-release-msvc.7z" --output mesa.7z
+          7z x mesa.7z -omesa -y | Out-Null
+          $icd = Get-ChildItem mesa -Recurse -Filter "lvp_icd*.json" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          New-Item -Path "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers" -Force | Out-Null
+          New-ItemProperty -Path "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers" -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
+
+      - name: Try it out
+        shell: pwsh
+        run: |
+          python scripts/qa/updater/test_package.py package.zip pictures
+          exit $LASTEXITCODE
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-start
+          path: pictures
+          retention-days: 7

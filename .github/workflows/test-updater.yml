@@ -1,0 +1,84 @@
+name: Test Updater
+
+# GeneralsX @build Jarrod Strachan 24/12/2026 Builds PlayFireAndManoeuvre.exe, which keeps the Windows game up to date, and tries it out
+on:
+  workflow_dispatch:
+    inputs:
+      real:
+        description: "Also install from the public releases (into an empty folder)"
+        type: boolean
+        default: false
+  push:
+    paths:
+      - "Core/Tools/Updater/**"
+      - "Core/Libraries/Source/MiniDumper/**"
+      - "scripts/qa/updater/**"
+      - ".github/workflows/test-updater.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  updater:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            Core/Tools/Updater
+            Core/Libraries/Source/MiniDumper
+            scripts/qa/updater
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -S Core/Tools/Updater -B build/updater -A x64
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build build/updater --config Release
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+
+      - name: Try it out
+        shell: pwsh
+        run: |
+          python scripts/qa/updater/test_updater.py build/updater/Release/PlayFireAndManoeuvre.exe
+          if ($LASTEXITCODE -ne 0) { throw "the updater has failures" }
+
+      # GeneralsX @build Jarrod Strachan 26/12/2026 The reports of a game that crashes
+      - name: Crash reports
+        shell: pwsh
+        run: |
+          python scripts/qa/updater/test_crash.py build/updater/Release/PlayFireAndManoeuvre.exe build/updater/Release/fam_crash_test.exe pictures
+          if ($LASTEXITCODE -ne 0) { throw "the crash reports have failures" }
+
+      - name: Upload pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-window
+          path: pictures
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Install from the public releases
+        if: ${{ inputs.real }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force game | Out-Null
+          Set-Content game/INIZH.big "stands for the original game"
+          foreach ($want in 10, 0) { # updated, then up to date
+            $p = Start-Process build/updater/Release/PlayFireAndManoeuvre.exe -Wait -PassThru -RedirectStandardOutput said.txt `
+              -ArgumentList "--quiet", "--no-start", "--folder", "`"$PWD\game`""
+            Get-Content said.txt
+            if ($p.ExitCode -ne $want) { throw "exit code $($p.ExitCode), not $want" }
+          }
+          Get-ChildItem game -Recurse -File | ForEach-Object { "{0,12:N0}  {1}" -f $_.Length, $_.FullName.Substring("$PWD\game\".Length) }
+          Get-Content game/FireAndManoeuvre-files.txt -TotalCount 3
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: FireAndManoeuvre-updater
+          path: build/updater/Release/PlayFireAndManoeuvre.exe
+          retention-days: 7

@@ -4,9 +4,9 @@ A fan-made, modern engine for a classic real-time strategy game: new lighting, w
 Windows and for Macs with Apple silicon. It runs with your own copy of Zero Hour, and is built on the source code that Electronic
 Arts released under the GNU General Public License.
 
-This place holds the Windows version and the files for its automatic updates.
+This place holds the source code, the Windows version and the files for its automatic updates.
 
-**You need your own copy of the game.** Nothing of the original game is here: no maps, sounds, models or pictures.
+**You need your own copy of the game.** Its maps, sounds, models and pictures are not here.
 
 ## Installing on Windows
 
@@ -38,16 +38,44 @@ it** lets you read it first. The last ten reports are in `%LOCALAPPDATA%\FireAnd
 
 If something is wrong but nothing crashed, [tell us here](../../issues).
 
-## Source code of the updater
+## Source code
 
-It is in the [updater](updater) folder, with the part that writes the reports:
+Everything the game is built from is here, for Windows and for Macs. The history before it came here is not.
+
+| Folder | What is in it |
+|---|---|
+| `Core/GeneralsX/Drivers/Graphics` | the new graphics: lighting, water, smoke, weather, and the models the program makes |
+| `Core/GameEngine/Source/GameClient/GUI/Modern` | the new menus |
+| `Core/Tools/Updater` | `PlayFireAndManoeuvre.exe`: updates and crash reports |
+| `GeneralsMD`, `Generals` | Zero Hour and Generals |
+| `scripts` | building, packing and testing |
+
+**Windows**, in a Developer PowerShell of Visual Studio 2022 with [vcpkg](https://github.com/microsoft/vcpkg):
 
 ```
-cmake -S updater -B build -A x64
-cmake --build build --config Release
-python updater/test_updater.py build/Release/PlayFireAndManoeuvre.exe
-python updater/test_crash.py build/Release/PlayFireAndManoeuvre.exe build/Release/fam_crash_test.exe pictures
+./scripts/build/windows/build-windows-zh.ps1
 ```
+
+**Mac with Apple silicon**, with the Xcode command line tools and the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home#mac):
+
+```
+brew install cmake ninja meson vcpkg
+./scripts/build/macos/build-macos-zh.sh
+./scripts/build/macos/bundle-macos-zh.sh
+```
+
+The Windows version is built by [this workflow](.github/workflows/build-windows.yml). What it makes between releases is for trying
+things out; to play, take the [latest release](../../releases/latest).
+
+## Built on
+
+- **Westwood Studios and Electronic Arts**: the original game, and its [source code](https://github.com/electronicarts/CnC_Generals_Zero_Hour)
+- **[GeneralsX](https://github.com/fbraz3/GeneralsX)** by Felipe Braz and contributors: the port to Mac, Linux and 64-bit Windows, which
+  this is a changed version of (since December 2026). [Its own README](docs/UPSTREAM_GENERALSX_README.md)
+- **[TheSuperHackers](https://github.com/TheSuperHackers/GeneralsGameCode)**: modernised code and many fixes
+- **[Fighter19](https://github.com/Fighter19)** and **[feliwir](https://github.com/feliwir)**: early work on SDL3, DXVK and OpenAL
+- **[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)**: the model for sharper textures ([licence](assets/upscaler/LICENSE-Real-ESRGAN.txt))
+- **Barlow**, **Liberation** and **Font Awesome**: lettering ([licences](assets/fonts))
 
 ## Licence
 

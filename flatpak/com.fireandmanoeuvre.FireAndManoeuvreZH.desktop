@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Fire & Manoeuvre
+Comment=Command & Conquer: Generals Zero Hour cross-platform port
+Icon=com.fireandmanoeuvre.FireAndManoeuvreZH
+Type=Application
+Categories=Game;StrategyGame;
+StartupNotify=true
+Terminal=false

@@ -1,0 +1,123 @@
+name: Test Graphics (Windows)
+
+# GeneralsX @build Jarrod Strachan 24/12/2026 Builds only the graphics drivers with Microsoft's compiler and draws the made-up test
+# scene: with the enhanced renderer on Vulkan (in software, Mesa's lavapipe) and with Direct3D 11 (Windows' own software driver).
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Core/GeneralsX/Drivers/Graphics/VulkanMetal/**"
+      - ".github/workflows/test-graphics-windows.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-graphics-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scene:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-bincache,readwrite
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: actions/cache/restore@v4
+        id: libraries
+        with:
+          path: ${{ github.workspace }}/vcpkg-bincache
+          key: vcpkg-scene-v1-windows-2022
+
+      - name: Libraries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vcpkg-bincache | Out-Null
+          cd $env:VCPKG_INSTALLATION_ROOT
+          .\vcpkg.exe install glslang vulkan-headers vulkan-loader zlib --triplet x64-windows
+          if ($LASTEXITCODE -ne 0) { throw "libraries failed" }
+
+      - uses: actions/cache/save@v4
+        if: steps.libraries.outputs.cache-hit != 'true'
+        with:
+          path: ${{ github.workspace }}/vcpkg-bincache
+          key: vcpkg-scene-v1-windows-2022
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake -S . -B build/scene -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSAGE_SCENE_TEST_ONLY=ON -DSAGE_USE_SDL3=ON -DSAGE_USE_DX8=ON -DSAGE_GFX_D3D8TO9=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          if ($LASTEXITCODE -ne 0) { throw "configure failed" }
+          cmake --build build/scene --target scene_test -- -k 0
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+
+      - name: Draw
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo pal1000/mesa-dist-win --pattern "mesa3d-*-release-msvc.7z" --output mesa.7z
+          7z x mesa.7z -omesa -y | Out-Null
+          $icd = Get-ChildItem mesa -Recurse -Filter "lvp_icd*.json" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          Write-Host "software Vulkan: $($icd.FullName)"
+          # (the Vulkan loader does not listen to VK_DRIVER_FILES in programs with administrator rights, as here)
+          New-Item -Path "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers" -Force | Out-Null
+          New-ItemProperty -Path "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers" -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
+          $exe = Get-ChildItem build/scene -Recurse -Filter scene_test.exe | Select-Object -First 1
+          Get-ChildItem build/scene -Recurse -Filter "SDL3.dll" | Select-Object -First 1 | Copy-Item -Destination $exe.DirectoryName -ErrorAction SilentlyContinue
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows/bin/*.dll" $exe.DirectoryName -Force
+          New-Item -ItemType Directory -Force pictures | Out-Null
+          $common = @{ SIZE = "960x540"; NATURAL = "1"; VPCUT = "1"; SCALE = "0.77" }
+          $tests = [ordered]@{
+            enhanced_day   = @{ DRIVER = "enhanced"; RT = "0"; SCREENDUMP = "1"; DUMPAT = "6" }
+            enhanced_night = @{ DRIVER = "enhanced"; RT = "3"; HOUR = "night"; MANYLIGHTS = "1"; SMOKY = "20"; SCREENDUMP = "1"; DUMPAT = "4" }
+            best_there_is  = @{ RT = "0"; SCREENDUMP = "1"; DUMPAT = "6" }
+            d3d11          = @{ DRIVER = "d3d11"; RT = "0"; DUMPAT = "6" }
+          }
+          $bad = 0
+          foreach ($name in $tests.Keys) {
+            $set = $common + $tests[$name] + @{ DUMP = "$PWD\pictures\$name.bmp" }
+            foreach ($k in $set.Keys) { Set-Item "env:$k" $set[$k] }
+            Write-Host "== $name"
+            $p = Start-Process $exe.FullName -ArgumentList "60" -PassThru -NoNewWindow -RedirectStandardOutput "pictures\$name.out.txt" -RedirectStandardError "pictures\$name.err.txt"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(400000)) { $p.Kill(); Write-Host "took too long"; $bad = 1 }
+            elseif ($p.ExitCode -ne 0) { Write-Host "stopped with $($p.ExitCode)"; $bad = 1 }
+            Get-Content "pictures\$name.out.txt", "pictures\$name.err.txt" | Select-Object -First 60
+            if (-not (Test-Path "pictures\$name.bmp")) { Write-Host "no picture"; $bad = 1 }
+            foreach ($k in $set.Keys) { Remove-Item "env:$k" }
+          }
+          exit $bad
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scene-pictures-windows
+          path: pictures
+          retention-days: 7
+
+      # (to try it on another computer)
+      - name: Collect the program
+        if: always()
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build/scene -Recurse -Filter scene_test.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force program | Out-Null
+          Copy-Item $exe.FullName, "$($exe.DirectoryName)/*.dll" program/
+
+      - name: Upload the program
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scene-program-windows
+          path: program
+          retention-days: 3

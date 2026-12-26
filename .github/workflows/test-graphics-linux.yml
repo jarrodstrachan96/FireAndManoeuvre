@@ -1,0 +1,72 @@
+name: Test Graphics (Linux)
+
+# GeneralsX @build Jarrod Strachan 24/12/2026 Draws the made-up test scene with the enhanced renderer on Vulkan, in software (Mesa's
+# lavapipe), watched by the Vulkan validation layer, with and without ray tracing.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Core/GeneralsX/Drivers/Graphics/VulkanMetal/**"
+      - ".github/workflows/test-graphics-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  scene:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    timeout-minutes: 40
+    steps:
+      - name: Install tools
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build git ca-certificates curl python3 python3-pil \
+            pkg-config zlib1g-dev libvulkan-dev glslang-dev glslang-tools spirv-tools mesa-vulkan-drivers vulkan-validationlayers vulkan-tools \
+            xvfb xauth gdb libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev > apt.log 2>&1 || { tail -30 apt.log; exit 1; }
+          apt-get install -y -qq --no-install-recommends libsdl3-dev libsdl3-image-dev > /dev/null 2>&1 || echo "no SDL3 packages here"
+
+      - uses: actions/checkout@v6
+
+      - name: Build
+        run: |
+          cmake -S . -B build/scene -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSAGE_SCENE_TEST_ONLY=ON -DSAGE_USE_SDL3=ON \
+            -DSAGE_GFX_VULKAN_METAL=ON -DSAGE_GFX_DXVK=OFF -DSAGE_GFX_OPENGL=OFF -DSAGE_GFX_VULKAN=OFF
+          cmake --build build/scene --target scene_test -- -k 0
+
+      - name: Draw
+        run: |
+          mkdir -p pictures
+          vulkaninfo --summary 2>/dev/null | grep -E "deviceName|driverInfo|apiVersion" || true
+          export DRIVER=enhanced SIZE=960x540 NATURAL=1 SCREENDUMP=1 VPCUT=1 SCALE=0.77 DUMPAT=6 FAM_VK_CHECK=1
+          bad=0
+          draw() {
+            name=$1; shift
+            echo "== $name"
+            env "$@" DUMP=pictures/$name.bmp timeout 600 xvfb-run -a -s "-screen 0 1280x800x24" \
+              gdb -q -batch -ex "handle SIGPIPE nostop" -ex run -ex "thread apply all bt 14" --args $(find build/scene -name scene_test -type f) 25 > pictures/$name.log 2>&1 || true
+            grep -q "exited normally" pictures/$name.log || { echo "it crashed"; bad=1; }
+            grep -v "New Thread\|Thread.*exited" pictures/$name.log | awk "!seen[\$0]++" | cut -c1-400 | head -150
+            [ -f pictures/$name.bmp ] || { echo "no picture"; bad=1; }
+          }
+          draw day_plain RT=0
+          draw day_rays RT=3
+          draw night_rays RT=3 HOUR=night MANYLIGHTS=1 SMOKY=20
+          draw storm RT=2 HOUR=storm RAIN=1 WET=1 SMOKY=10
+          python3 -c "
+          import glob
+          from PIL import Image, ImageStat
+          for f in sorted(glob.glob('pictures/*.bmp')):
+              p = Image.open(f).convert('RGB'); p.save(f[:-3] + 'png'); print(f, [round(v) for v in ImageStat.Stat(p).mean])"
+          rm -f pictures/*.bmp
+          exit $bad
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scene-pictures-linux
+          path: pictures
+          retention-days: 7

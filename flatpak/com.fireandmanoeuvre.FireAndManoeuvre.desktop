@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Fire & Manoeuvre (Generals)
+Comment=Command & Conquer: Generals cross-platform port
+Icon=com.fireandmanoeuvre.FireAndManoeuvre
+Type=Application
+Categories=Game;StrategyGame;
+StartupNotify=true
+Terminal=false
