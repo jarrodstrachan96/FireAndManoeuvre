@@ -274,9 +274,11 @@ void writeMesh(Writer &w, const char *container, Int picture, const FamModel::Pa
 	w.close(mesh, TRUE);
 }
 
-// The pictures of the surfaces. A thread of its own makes them all once, starting when the game
-// first draws anything (the main menu), and keeps them in the player's folder; after that it only
-// reads the ones a match asks for. While a loading screen waits for those, a few more threads help.
+// The pictures of the surfaces. A crew of threads makes them all once, starting when the game first draws anything (the
+// main menu), and keeps them in the player's folder; after that it only reads the ones a match asks for.
+// GeneralsX @performance Jarrod Strachan 26/12/2026 The first time takes the whole processor now: in the menu whatever the
+// game itself leaves, on a loading screen all of it, and only a little while a match is played. It used to be one thread
+// and its helpers in the menu, too.
 class Pictures
 {
 public:
@@ -292,7 +294,10 @@ public:
 		FamModel::Look look;
 		FamModel::find("", look);
 		FamModel::pictureKey(0);
-		m_crew.emplace_back([this] { work(TRUE); });
+		// (more can read than make: a picture being made takes several hundred megabytes, and more than one thread)
+		const UnsignedInt crew = std::clamp(m_cores / 2u, 2u, 8u);
+		for (UnsignedInt i = 0; i < crew; ++i)
+			m_crew.emplace_back([this] { work(); });
 	}
 	~Pictures()
 	{
@@ -305,11 +310,26 @@ public:
 		for (std::thread &t : m_crew)
 			t.join();
 	}
-	void getHelp()
+	// A loading screen waits, for the next second at least.
+	void hurry()
 	{
-		const size_t most = 1u + std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 3u);
-		while (m_crew.size() < most)
-			m_crew.emplace_back([this] { work(FALSE); });
+		const std::lock_guard<std::mutex> hold(m_lock);
+		const Bool already = isWaitedFor();
+		m_waitedUntil = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+		if (!already)
+			m_wake.notify_all();
+	}
+	void setPlaying(Bool playing)
+	{
+		if (m_playing == playing)
+			return; // (only the game's own thread changes it)
+		const std::lock_guard<std::mutex> hold(m_lock);
+		m_playing = playing;
+		m_wake.notify_all();
+	}
+	Bool isMade(Int picture) const
+	{
+		return FamModel::hasPicture(m_folder.c_str(), picture);
 	}
 	// The picture once it is there; else null, and it is on its way.
 	Ptr take(Int picture)
@@ -321,6 +341,7 @@ public:
 			Ptr p = ready->second;
 			m_ready.erase(ready);
 			m_wanted.erase(picture);
+			m_wake.notify_all();
 			return p;
 		}
 		if (m_wanted.insert(picture).second)
@@ -330,80 +351,140 @@ public:
 		}
 		return nullptr;
 	}
+	// needed: what is still there of others, nobody came for. soon: to be made next when nobody waits for any.
+	void startMatch(const std::set<Int> &needed, const std::vector<Int> &soon)
+	{
+		const std::lock_guard<std::mutex> hold(m_lock);
+		for (auto it = m_ready.begin(); it != m_ready.end();)
+			if (needed.count(it->first) == 0)
+			{
+				m_wanted.erase(it->first);
+				it = m_ready.erase(it);
+			}
+			else
+				++it;
+		m_soon.assign(soon.begin(), soon.end());
+		m_wake.notify_all();
+	}
 
 private:
-	// ahead: makes those nobody has asked for yet, too.
-	void work(Bool ahead)
+	Bool isWaitedFor() const { return std::chrono::steady_clock::now() < m_waitedUntil; }
+	// (not faster than they are handed on: each is some ten megabytes)
+	Bool canRead() const { return !m_asked.empty() && (!isWaitedFor() || m_ready.size() < 64u); }
+	UnsignedInt makersNow() const
 	{
-		Int next = ahead ? Int(FamModel::kRock) : FamModel::pictures();
+		return isWaitedFor() ? 1u + std::clamp(m_cores / 4u, 1u, 3u) : m_playing ? 1u : std::clamp(m_cores / 4u, 1u, 3u);
+	}
+
+	void work()
+	{
+		enum { READ, MAKE, AHEAD } task = READ;
 		for (;;)
 		{
 			Int picture = 0;
-			Bool asked = FALSE;
+			Bool waitedFor = FALSE, playing = FALSE;
 			{
 				std::unique_lock<std::mutex> hold(m_lock);
-				m_wake.wait(hold, [&] { return m_stop || !m_asked.empty() || next < FamModel::pictures(); });
+				m_wake.wait(hold, [&] {
+					return m_stop || canRead() || (m_making < makersNow() && (!m_toMake.empty() || !m_soon.empty() || m_next < FamModel::pictures()));
+				});
 				if (m_stop)
 					return;
-				asked = !m_asked.empty();
-				if (asked)
+				if (canRead())
 				{
+					task = READ;
 					picture = m_asked.front();
 					m_asked.pop_front();
 				}
+				else if (!m_toMake.empty())
+				{
+					task = MAKE;
+					picture = m_toMake.front();
+					m_toMake.pop_front();
+				}
 				else
-					picture = next++;
+				{
+					task = AHEAD;
+					if (!m_soon.empty())
+					{
+						picture = m_soon.front();
+						m_soon.pop_front();
+					}
+					else if (picture = m_next++; !FamModel::isMadeAhead(picture))
+						continue;
+				}
 				if (!m_busy.insert(picture).second)
 					continue; // whoever is at it hands it over
+				if (task != READ)
+					++m_making;
+				waitedFor = isWaitedFor();
+				playing = m_playing;
 			}
 			Ptr p;
+			Bool absent = FALSE;
 			// GeneralsX @bugfix Jarrod Strachan 26/12/2026 Out of memory, or a folder that cannot be used, ended the game here
 			try
 			{
-				if (asked || (FamModel::isMadeAhead(picture) && !FamModel::hasPicture(m_folder.c_str(), picture)))
+				if (task == READ)
 				{
-					FamModel::workInBackground(!asked); // a match may be running
+					FamModel::setPace(FamModel::Pace::Hurry);
 					p = std::make_shared<FamModel::Picture>();
-					if (!asked || !FamModel::loadPicture(m_folder.c_str(), picture, *p))
+					if (!FamModel::loadPicture(m_folder.c_str(), picture, *p))
 					{
-						FamModel::makePicture(picture, *p);
-						{
-							const std::lock_guard<std::mutex> hold(m_lock);
-							if (m_stop)
-								return;
-						}
-						FamModel::savePicture(m_folder.c_str(), picture, *p);
+						p = nullptr;
+						absent = TRUE;
 					}
+				}
+				else if (task == MAKE || !isMade(picture))
+				{
+					FamModel::setPace(waitedFor ? FamModel::Pace::Hurry : playing ? FamModel::Pace::Gentle : FamModel::Pace::Spare);
+					FamModel::useThreads(playing && !waitedFor ? std::clamp(m_cores / 4u, 1u, 4u) : std::clamp(m_cores / 2u, 1u, 8u));
+					p = std::make_shared<FamModel::Picture>();
+					FamModel::makePicture(picture, *p);
+					{
+						const std::lock_guard<std::mutex> hold(m_lock);
+						if (m_stop)
+							return;
+					}
+					FamModel::savePicture(m_folder.c_str(), picture, *p);
 				}
 			}
 			catch (const std::exception &e)
 			{
 				logLine("picture %d is not made: %s\n", picture, e.what());
-				if (asked && (p == nullptr || p->color.empty()))
+				if (task != AHEAD && (p == nullptr || p->color.empty()))
 					p = std::make_shared<FamModel::Picture>(); // (an empty one: nobody waits for it any longer, and the original stays)
 				else if (p != nullptr && p->color.empty())
 					p = nullptr;
 			}
 			const std::lock_guard<std::mutex> hold(m_lock);
 			m_busy.erase(picture);
-			if (m_wanted.count(picture) == 0)
-				continue;
-			if (p != nullptr)
-				m_ready[picture] = p;
-			else // asked for while this only looked whether it was there
+			if (task != READ)
+				--m_making;
+			if (m_wanted.count(picture) != 0)
 			{
-				m_asked.push_front(picture);
-				m_wake.notify_all();
+				if (p != nullptr)
+					m_ready[picture] = p;
+				else if (absent)
+					m_toMake.push_back(picture);
+				else // asked for while this only looked whether it was there
+					m_asked.push_front(picture);
 			}
+			m_wake.notify_all();
 		}
 	}
 
+	const UnsignedInt m_cores = std::max(1u, std::thread::hardware_concurrency());
 	std::string m_folder;
 	std::mutex m_lock;
 	std::condition_variable m_wake;
-	std::deque<Int> m_asked;
+	std::deque<Int> m_asked, m_toMake, m_soon; // to be read; found missing; nobody waits for
+	Int m_next = Int(FamModel::kRock);         // the rest of those made ahead, in their order
+	UnsignedInt m_making = 0;
 	std::set<Int> m_wanted, m_busy; // asked for and not handed over yet; being made or read
 	std::map<Int, Ptr> m_ready;
+	std::chrono::steady_clock::time_point m_waitedUntil;
+	Bool m_playing = FALSE;
 	Bool m_stop = FALSE;
 	std::vector<std::thread> m_crew;
 };
@@ -1277,15 +1358,21 @@ UnsignedInt prepareMatch()
 	for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
 		if (const Player *player = ThePlayerList->getNthPlayer(i))
 			sidesOf(player->getSide().str(), sides);
-	std::set<Int> needed = { FamModel::kLattice, FamModel::kTracks };
+	std::set<Int> needed = { FamModel::kLattice, FamModel::kTracks }, neutral;
 	s_recruits.clear();
 	const Bool night = TheGlobalData->m_timeOfDay == TIME_OF_DAY_NIGHT;
 	for (const ThingTemplate *t = TheThingFactory->firstTemplate(); t != nullptr; t = t->friend_getNextTemplate())
 	{
 		if (sides.count(t->getDefaultOwningSide().str()) == 0)
 			continue;
+		// GeneralsX @performance Jarrod Strachan 26/12/2026 Of the houses that belong to nobody, only those on this map: no one
+		// builds them, and those of all the other maps were hundreds of pictures, for a first match to wait for and every
+		// one to hold in the graphics card's memory. The rest of it (cars, crates, people) a map may bring in later.
+		const Bool nobodys = t->getDefaultOwningSide() == "Civilian";
+		if (nobodys && t->isKindOf(KINDOF_STRUCTURE))
+			continue;
 		std::set<std::string> soldiers;
-		picturesOf(t, needed, &soldiers);
+		picturesOf(t, nobodys ? neutral : needed, &soldiers);
 		if (soldiers.empty() || !t->isKindOf(KINDOF_INFANTRY))
 			continue;
 		for (Int i = 0; i < ThePlayerList->getPlayerCount(); ++i)
@@ -1307,6 +1394,18 @@ UnsignedInt prepareMatch()
 		if (t != nullptr)
 			picturesOf(t, needed);
 
+	// What may turn up later is read now as well if it is there; if not, it is made while the match is on.
+	std::vector<Int> soon;
+	for (const Int picture : neutral)
+		if (needed.count(picture) == 0)
+		{
+			if (s_textures.count(picture) != 0 || pictures().isMade(picture))
+				needed.insert(picture);
+			else
+				soon.push_back(picture);
+		}
+	pictures().startMatch(needed, soon);
+
 	// Those of the last match that this one has no use for make room.
 	for (auto it = s_textures.begin(); it != s_textures.end();)
 		if (it->second != nullptr && needed.count(it->first) == 0)
@@ -1316,21 +1415,29 @@ UnsignedInt prepareMatch()
 		}
 		else
 			++it;
-	pictures().getHelp();
+	pictures().hurry();
 	for (const Int picture : needed)
 		if (provideTexture(picture, TRUE) == LATER)
 			s_awaited.insert(picture);
 	std::string names;
 	for (const std::string &side : sides)
 		names += (names.empty() ? "" : ", ") + side;
-	logLine("match of %s: %d pictures, %d to be read or made; %d soldiers\n", names.c_str(), Int(needed.size()), Int(s_awaited.size()), Int(s_recruits.size()));
+	logLine("match of %s: %d pictures, %d to be read or made; %d may follow later; %d soldiers\n", names.c_str(), Int(needed.size()), Int(s_awaited.size()), Int(soon.size()), Int(s_recruits.size()));
 	FamMenu::prepareMatch();
 	return UnsignedInt(s_awaited.size() + s_recruits.size());
+}
+
+void setPlaying(Bool playing)
+{
+	if (enabled())
+		pictures().setPlaying(playing);
 }
 
 UnsignedInt matchLeft()
 {
 	const Bool any = !s_awaited.empty() || !s_recruits.empty();
+	if (any)
+		pictures().hurry();
 	const auto start = std::chrono::steady_clock::now();
 	const auto early = [start]() { return std::chrono::steady_clock::now() - start < std::chrono::milliseconds(50); };
 	for (auto it = s_awaited.begin(); it != s_awaited.end() && early();)

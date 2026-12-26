@@ -2238,6 +2238,7 @@ void W3DDisplay::draw()
 
 	// Fire & Manoeuvre: "Prepare All Textures", a few each frame, and its button's text.
 	famPrepareAllTick();
+	FamModels::setPlaying(TheGameLogic && TheGameLogic->isInGame() && !TheGameLogic->isInShellGame());
 	EnhancedGraphicsOptions::tick();
 	FamStudy::tick();
 
@@ -3934,9 +3935,9 @@ void W3DDisplay::famPrepareAllTick()
 	}
 	uint32_t done = 0, queued = 0;
 	GeneralsX::Graphics::aiUpscalingPrepareProgress( done, queued );
-	// A few at a time: a handful waiting at most (each holds its pixels), a few milliseconds a frame.
-	while (p.next < p.names.size() && queued - done < 6 &&
-		std::chrono::steady_clock::now() - start < std::chrono::milliseconds( 6 ))
+	// Enough at a time that the graphics card never waits for the next frame, though each holds its pixels.
+	while (p.next < p.names.size() && queued - done < 32 &&
+		std::chrono::steady_clock::now() - start < std::chrono::milliseconds( 8 ))
 	{
 		famPrepareFile( p.names[p.next++] );
 		GeneralsX::Graphics::aiUpscalingPrepareProgress( done, queued );

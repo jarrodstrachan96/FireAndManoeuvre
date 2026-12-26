@@ -48,6 +48,8 @@ Bool enabled(); // the option
 // all it can show, and gives how many are not there yet; then how many are still missing, until 0.
 UnsignedInt prepareMatch();
 UnsignedInt matchLeft();
+// Every frame: whether a match is on, so the surfaces still to be made leave it the processor.
+void setPlaying(Bool playing);
 
 // A part of ours that is seen when a part of the game's model is: their places among its parts.
 struct Link

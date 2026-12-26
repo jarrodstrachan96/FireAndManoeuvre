@@ -35,6 +35,11 @@
 #if defined(FAM_HAVE_ZLIB)
 #include <zlib.h>
 #endif
+#if defined(__ARM_NEON) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <sys/qos.h>
@@ -62,7 +67,7 @@ namespace FamModel
 {
 namespace
 {
-thread_local bool t_background = false;
+thread_local Pace t_pace = Pace::Hurry;
 std::atomic<bool> s_leave{ false };
 }
 
@@ -71,13 +76,23 @@ void leaveUnfinished()
 	s_leave = true;
 }
 
-void workInBackground(bool background)
+namespace
 {
-	t_background = background;
+std::atomic<unsigned> s_threads{ std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u) };
+}
+void useThreads(unsigned each)
+{
+	s_threads = std::max(each, 1u);
+}
+
+void setPace(Pace pace)
+{
+	t_pace = pace;
 #if defined(__APPLE__)
-	pthread_set_qos_class_self_np(background ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0);
+	// (the lowest of these is kept to the slow cores; the game's own thread comes before the others)
+	pthread_set_qos_class_self_np(pace == Pace::Gentle ? QOS_CLASS_UTILITY : pace == Pace::Spare ? QOS_CLASS_DEFAULT : QOS_CLASS_USER_INITIATED, 0);
 #elif defined(_WIN32)
-	SetThreadPriority(GetCurrentThread(), background ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+	SetThreadPriority(GetCurrentThread(), pace == Pace::Hurry ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
 #endif
 }
 
@@ -88,9 +103,9 @@ template <class F> void together(unsigned threads, const F &work)
 {
 	std::vector<std::thread> crew;
 	for (; threads > 1u; --threads)
-		crew.emplace_back([&work, background = t_background] {
-			if (background)
-				workInBackground(true);
+		crew.emplace_back([&work, pace = t_pace] {
+			if (pace != Pace::Hurry)
+				setPace(pace);
 			work();
 		});
 	work();
@@ -1181,36 +1196,318 @@ const Layout &layout(int design)
 	return *l;
 }
 
-// Triangles sorted into boxes within boxes, to ask what lies in the way of a ray.
-struct Rays
+// Four numbers at a time, with the processor's own instructions for it: a sum gives each the very result it gives one alone.
+#if defined(__ARM_NEON) || defined(_M_ARM64)
+struct F4 { float32x4_t v; };
+struct M4 { uint32x4_t v; };
+inline F4 all4(float x) { return { vdupq_n_f32(x) }; }
+inline F4 load4(const float *p) { return { vld1q_f32(p) }; }
+inline void store4(float *p, F4 a) { vst1q_f32(p, a.v); }
+inline F4 operator+(F4 a, F4 b) { return { vaddq_f32(a.v, b.v) }; }
+inline F4 operator-(F4 a, F4 b) { return { vsubq_f32(a.v, b.v) }; }
+inline F4 operator*(F4 a, F4 b) { return { vmulq_f32(a.v, b.v) }; }
+inline F4 operator/(F4 a, F4 b) { return { vdivq_f32(a.v, b.v) }; }
+inline F4 min4(F4 a, F4 b) { return { vminq_f32(a.v, b.v) }; }
+inline F4 max4(F4 a, F4 b) { return { vmaxq_f32(a.v, b.v) }; }
+inline M4 operator<(F4 a, F4 b) { return { vcltq_f32(a.v, b.v) }; }
+inline M4 operator<=(F4 a, F4 b) { return { vcleq_f32(a.v, b.v) }; }
+inline M4 operator&(M4 a, M4 b) { return { vandq_u32(a.v, b.v) }; }
+inline unsigned bits4(M4 m)
 {
-	struct Node { V3 lo, hi; int first, count, right; };
-	std::vector<std::array<V3, 3>> tri;
-	std::vector<Node> nodes;
+	static const uint32_t each[4] = { 1u, 2u, 4u, 8u };
+	return vaddvq_u32(vandq_u32(m.v, vld1q_u32(each)));
+}
+#elif defined(__SSE2__) || defined(_M_X64)
+struct F4 { __m128 v; };
+struct M4 { __m128 v; };
+inline F4 all4(float x) { return { _mm_set1_ps(x) }; }
+inline F4 load4(const float *p) { return { _mm_loadu_ps(p) }; }
+inline void store4(float *p, F4 a) { _mm_storeu_ps(p, a.v); }
+inline F4 operator+(F4 a, F4 b) { return { _mm_add_ps(a.v, b.v) }; }
+inline F4 operator-(F4 a, F4 b) { return { _mm_sub_ps(a.v, b.v) }; }
+inline F4 operator*(F4 a, F4 b) { return { _mm_mul_ps(a.v, b.v) }; }
+inline F4 operator/(F4 a, F4 b) { return { _mm_div_ps(a.v, b.v) }; }
+inline F4 min4(F4 a, F4 b) { return { _mm_min_ps(a.v, b.v) }; }
+inline F4 max4(F4 a, F4 b) { return { _mm_max_ps(a.v, b.v) }; }
+inline M4 operator<(F4 a, F4 b) { return { _mm_cmplt_ps(a.v, b.v) }; }
+inline M4 operator<=(F4 a, F4 b) { return { _mm_cmple_ps(a.v, b.v) }; }
+inline M4 operator&(M4 a, M4 b) { return { _mm_and_ps(a.v, b.v) }; }
+inline unsigned bits4(M4 m) { return static_cast<unsigned>(_mm_movemask_ps(m.v)); }
+#else
+struct F4 { float v[4]; };
+struct M4 { unsigned v; };
+template <class F> F4 each4(const F &one) { return { { one(0), one(1), one(2), one(3) } }; }
+template <class F> M4 mark4(const F &one) { return { (one(0) ? 1u : 0u) | (one(1) ? 2u : 0u) | (one(2) ? 4u : 0u) | (one(3) ? 8u : 0u) }; }
+inline F4 all4(float x) { return { { x, x, x, x } }; }
+inline F4 load4(const float *p) { return { { p[0], p[1], p[2], p[3] } }; }
+inline void store4(float *p, F4 a) { std::copy(a.v, a.v + 4, p); }
+inline F4 operator+(F4 a, F4 b) { return each4([&](int i) { return a.v[i] + b.v[i]; }); }
+inline F4 operator-(F4 a, F4 b) { return each4([&](int i) { return a.v[i] - b.v[i]; }); }
+inline F4 operator*(F4 a, F4 b) { return each4([&](int i) { return a.v[i] * b.v[i]; }); }
+inline F4 operator/(F4 a, F4 b) { return each4([&](int i) { return a.v[i] / b.v[i]; }); }
+inline F4 min4(F4 a, F4 b) { return each4([&](int i) { return std::min(a.v[i], b.v[i]); }); }
+inline F4 max4(F4 a, F4 b) { return each4([&](int i) { return std::max(a.v[i], b.v[i]); }); }
+inline M4 operator<(F4 a, F4 b) { return mark4([&](int i) { return a.v[i] < b.v[i]; }); }
+inline M4 operator<=(F4 a, F4 b) { return mark4([&](int i) { return a.v[i] <= b.v[i]; }); }
+inline M4 operator&(M4 a, M4 b) { return { a.v & b.v }; }
+inline unsigned bits4(M4 m) { return m.v; }
+#endif
 
-	int build(int first, int count)
+typedef std::array<V3, 3> Triangle;
+struct Box
+{
+	V3 lo = { 1e9f, 1e9f, 1e9f }, hi = { -1e9f, -1e9f, -1e9f };
+	void add(V3 a, V3 b)
 	{
-		Node n = { { 1e9f, 1e9f, 1e9f }, { -1e9f, -1e9f, -1e9f }, first, count, 0 };
+		lo = { std::min(lo.x, a.x), std::min(lo.y, a.y), std::min(lo.z, a.z) };
+		hi = { std::max(hi.x, b.x), std::max(hi.y, b.y), std::max(hi.z, b.z) };
+	}
+};
+
+// Triangles sorted into boxes within boxes, to ask what lies in the way of a ray: of four boxes or triangles at once.
+// (A box is never entered later than what lies in it, rounded or not, so asking its grandchildren without its children
+// changes nothing.)
+struct Tree
+{
+	struct Node { Box box; int first, count, right; };
+	struct Four { float lo[3][4], hi[3][4]; int32_t at[4]; }; // at: a Four, or a Leaf as ~at
+	struct Leaf { float a[3][4], e[3][4], f[3][4]; int32_t id[4]; }; // a corner and two edges of each
+	std::vector<Node> nodes;
+	std::vector<Four> fours;
+	std::vector<Leaf> leaves;
+
+	// Of a pair, the first lot goes to the left; half of them (halves), or whatever gives rays the least to do. The
+	// order of the triangles is left as sorted.
+	void build(std::vector<std::pair<Triangle, int32_t>> &tri, bool halves, float margin)
+	{
+		if (tri.empty())
+			return;
+		split(tri, 0, static_cast<int>(tri.size()), halves);
+		for (Node &n : nodes)
+		{
+			n.box.lo = n.box.lo - V3{ margin, margin, margin };
+			n.box.hi = n.box.hi + V3{ margin, margin, margin };
+		}
+		widen(tri, 0);
+	}
+
+	int split(std::vector<std::pair<Triangle, int32_t>> &tri, int first, int count, bool halves)
+	{
+		Node n = { {}, first, count, 0 };
 		for (int i = first; i < first + count; ++i)
-			for (V3 v : tri[static_cast<size_t>(i)])
-			{
-				n.lo = { std::min(n.lo.x, v.x), std::min(n.lo.y, v.y), std::min(n.lo.z, v.z) };
-				n.hi = { std::max(n.hi.x, v.x), std::max(n.hi.y, v.y), std::max(n.hi.z, v.z) };
-			}
+			for (V3 v : tri[static_cast<size_t>(i)].first)
+				n.box.add(v, v);
 		const int id = static_cast<int>(nodes.size());
 		nodes.push_back(n);
 		if (count > 4)
 		{
-			const V3 d = n.hi - n.lo;
-			const int axis = d.x > d.y && d.x > d.z ? 0 : d.y > d.z ? 1 : 2;
-			auto mid = [axis](const std::array<V3, 3> &t) { return axis == 0 ? t[0].x + t[1].x + t[2].x : axis == 1 ? t[0].y + t[1].y + t[2].y : t[0].z + t[1].z + t[2].z; };
-			std::nth_element(tri.begin() + first, tri.begin() + first + count / 2, tri.begin() + first + count, [&](auto &p, auto &q) { return mid(p) < mid(q); });
+			int left = count / 2;
+			if (halves)
+			{
+				const V3 d = n.box.hi - n.box.lo;
+				const int axis = d.x > d.y && d.x > d.z ? 0 : d.y > d.z ? 1 : 2;
+				std::nth_element(tri.begin() + first, tri.begin() + first + left, tri.begin() + first + count, [&](auto &p, auto &q) { return middle(p.first, axis) < middle(q.first, axis); });
+			}
+			else
+				left = divide(tri, first, count);
 			nodes[static_cast<size_t>(id)].count = 0;
-			build(first, count / 2);
-			const int right = build(first + count / 2, count - count / 2);
+			split(tri, first, left, halves);
+			const int right = split(tri, first + left, count - left, halves);
 			nodes[static_cast<size_t>(id)].right = right;
 		}
 		return id;
+	}
+
+	static float middle(const Triangle &t, int axis) // (three times it)
+	{
+		return axis == 0 ? t[0].x + t[1].x + t[2].x : axis == 1 ? t[0].y + t[1].y + t[2].y : t[0].z + t[1].z + t[2].z;
+	}
+
+	// Sorts some into two lots and tells how many the first has: where the surface of the box round each, times what is
+	// in it, is the least.
+	static int divide(std::vector<std::pair<Triangle, int32_t>> &tri, int first, int count)
+	{
+		constexpr int kSteps = 16;
+		struct Lot
+		{
+			Box box;
+			int count = 0;
+			void add(const Lot &o) { box.add(o.box.lo, o.box.hi); count += o.count; }
+			float cost() const { const V3 d = box.hi - box.lo; return (d.x * d.y + d.y * d.z + d.z * d.x) * static_cast<float>((count + 3) / 4); }
+		};
+		const auto stepOf = [&](float at, float lo, float per) { return std::clamp(static_cast<int>((at - lo) * per), 0, kSteps - 1); };
+		const auto begin = tri.begin() + first, end = begin + count;
+		float best = 1e30f, from = 0.0f, scale = 0.0f;
+		int bestAxis = -1, bestAt = 0;
+		for (int axis = 0; axis < 3; ++axis)
+		{
+			float lo = 1e30f, hi = -1e30f;
+			for (auto t = begin; t != end; ++t)
+			{
+				lo = std::min(lo, middle(t->first, axis));
+				hi = std::max(hi, middle(t->first, axis));
+			}
+			if (hi - lo < 1e-5f)
+				continue;
+			const float per = static_cast<float>(kSteps) / (hi - lo);
+			Lot steps[kSteps], before[kSteps], sum;
+			for (auto t = begin; t != end; ++t)
+			{
+				Lot &l = steps[stepOf(middle(t->first, axis), lo, per)];
+				for (V3 v : t->first)
+					l.box.add(v, v);
+				++l.count;
+			}
+			for (int i = 0; i < kSteps; ++i)
+			{
+				before[i] = sum;
+				sum.add(steps[i]);
+			}
+			sum = Lot();
+			for (int i = kSteps - 1; i > 0; --i)
+			{
+				sum.add(steps[i]);
+				if (sum.count == 0 || before[i].count == 0)
+					continue;
+				const float cost = before[i].cost() + sum.cost();
+				if (cost < best)
+				{
+					best = cost;
+					bestAxis = axis;
+					bestAt = i;
+					from = lo;
+					scale = per;
+				}
+			}
+		}
+		if (bestAxis < 0)
+			return count / 2; // all in one place
+		return static_cast<int>(std::partition(begin, end, [&](const auto &t) { return stepOf(middle(t.first, bestAxis), from, scale) < bestAt; }) - begin);
+	}
+
+	int32_t leafOf(const std::vector<std::pair<Triangle, int32_t>> &tri, const Node &n)
+	{
+		Leaf l = {}; // (one with no size is never hit)
+		for (int i = 0; i < n.count; ++i)
+		{
+			const Triangle &t = tri[static_cast<size_t>(n.first + i)].first;
+			const V3 e = t[1] - t[0], f = t[2] - t[0];
+			l.a[0][i] = t[0].x; l.a[1][i] = t[0].y; l.a[2][i] = t[0].z;
+			l.e[0][i] = e.x; l.e[1][i] = e.y; l.e[2][i] = e.z;
+			l.f[0][i] = f.x; l.f[1][i] = f.y; l.f[2][i] = f.z;
+			l.id[i] = tri[static_cast<size_t>(n.first + i)].second;
+		}
+		leaves.push_back(l);
+		return ~static_cast<int32_t>(leaves.size() - 1u);
+	}
+
+	int32_t widen(const std::vector<std::pair<Triangle, int32_t>> &tri, int id)
+	{
+		int kids[4], count = 0;
+		const auto add = [&](int kid) {
+			const Node &n = nodes[static_cast<size_t>(kid)];
+			if (n.count == 0)
+			{
+				kids[count++] = kid + 1;
+				kids[count++] = n.right;
+			}
+			else
+				kids[count++] = kid;
+		};
+		if (const Node &n = nodes[static_cast<size_t>(id)]; n.count == 0)
+		{
+			add(id + 1);
+			add(n.right);
+		}
+		else
+			kids[count++] = id;
+		const size_t made = fours.size();
+		fours.emplace_back();
+		Four f = {};
+		for (int k = 0; k < 4; ++k)
+		{
+			const bool is = k < count;
+			const Node n = is ? nodes[static_cast<size_t>(kids[k])] : Node{ { { 1e9f, 1e9f, 1e9f }, { 1e9f, 1e9f, 1e9f } }, 0, 0, 0 };
+			f.lo[0][k] = n.box.lo.x; f.lo[1][k] = n.box.lo.y; f.lo[2][k] = n.box.lo.z;
+			f.hi[0][k] = n.box.hi.x; f.hi[1][k] = n.box.hi.y; f.hi[2][k] = n.box.hi.z;
+			f.at[k] = !is ? 0 : n.count == 0 ? widen(tri, kids[k]) : leafOf(tri, n);
+		}
+		fours[made] = f;
+		return static_cast<int32_t>(made);
+	}
+
+	// How far a ray gets, at most far; and what stops it, or -1. inv: one by each of its direction.
+	float cast(V3 o, V3 d, V3 inv, float far, int32_t &what) const
+	{
+		what = -1;
+		const F4 ox = all4(o.x), oy = all4(o.y), oz = all4(o.z), dx = all4(d.x), dy = all4(d.y), dz = all4(d.z), ix = all4(inv.x), iy = all4(inv.y), iz = all4(inv.z), none = all4(0.0f), one = all4(1.0f), tiny = all4(1e-10f);
+		struct Wait { int32_t at; float from; } stack[256];
+		int top = 0;
+		stack[top++] = { 0, 0.0f };
+		while (top > 0)
+		{
+			const Wait w = stack[--top];
+			if (w.from > far)
+				continue;
+			if (w.at >= 0)
+			{
+				const Four &n = fours[static_cast<size_t>(w.at)];
+				const F4 x0 = (load4(n.lo[0]) - ox) * ix, x1 = (load4(n.hi[0]) - ox) * ix, y0 = (load4(n.lo[1]) - oy) * iy, y1 = (load4(n.hi[1]) - oy) * iy, z0 = (load4(n.lo[2]) - oz) * iz, z1 = (load4(n.hi[2]) - oz) * iz;
+				const F4 in = max4(max4(min4(x0, x1), min4(y0, y1)), max4(min4(z0, z1), none)), out = min4(min4(max4(x0, x1), max4(y0, y1)), min4(max4(z0, z1), all4(far)));
+				const unsigned hit = bits4(in <= out);
+				if (hit == 0u)
+					continue;
+				float from[4];
+				store4(from, in);
+				for (int k = 3; k >= 0; --k) // (the first is asked first)
+					if ((hit >> k & 1u) != 0u && top < 256)
+						stack[top++] = { n.at[k], from[k] };
+				continue;
+			}
+			const Leaf &t = leaves[static_cast<size_t>(~w.at)];
+			const F4 ex = load4(t.e[0]), ey = load4(t.e[1]), ez = load4(t.e[2]), fx = load4(t.f[0]), fy = load4(t.f[1]), fz = load4(t.f[2]);
+			const F4 px = dy * fz - dz * fy, py = dz * fx - dx * fz, pz = dx * fy - dy * fx, det = ex * px + ey * py + ez * pz;
+			const F4 sx = ox - load4(t.a[0]), sy = oy - load4(t.a[1]), sz = oz - load4(t.a[2]), qx = sy * ez - sz * ey, qy = sz * ex - sx * ez, qz = sx * ey - sy * ex;
+			const F4 u = (sx * px + sy * py + sz * pz) / det, v = (dx * qx + dy * qy + dz * qz) / det, at = (fx * qx + fy * qy + fz * qz) / det;
+			const unsigned hit = bits4((tiny <= max4(det, none - det)) & (none <= u) & (none <= v) & (u + v <= one) & (none < at) & (at < all4(far)));
+			if (hit == 0u)
+				continue;
+			float ways[4];
+			store4(ways, at);
+			for (int k = 0; k < 4; ++k)
+				if ((hit >> k & 1u) != 0u && ways[k] < far)
+				{
+					far = ways[k];
+					what = t.id[k];
+				}
+		}
+		return far;
+	}
+};
+
+// GeneralsX @performance Jarrod Strachan 26/12/2026 Painting spent four fifths of its time asking what lies in the way of a
+// ray. The tree that was always asked splits everything in halves; a better one is asked first now. The answers must be
+// the same to the last bit, as pictures must not differ between players, and rounding makes the old tree pass by a triangle
+// at the very rim of its box now and then: so what the new one finds counts only if the old one is sure to find it too,
+// and in the rare other case that one is asked itself. (The new one's boxes are a little larger, so it passes nothing by.)
+struct Rays
+{
+	std::vector<Triangle> tri;
+	std::vector<Box> boxOf; // for each, the old tree's smallest box with it in
+	Tree halves, quick;
+
+	void build()
+	{
+		std::vector<std::pair<Triangle, int32_t>> all;
+		for (const Triangle &t : tri)
+			all.push_back({ t, static_cast<int32_t>(all.size()) });
+		std::vector<std::pair<Triangle, int32_t>> again = all;
+		halves.build(all, true, 0.0f);
+		boxOf.resize(tri.size());
+		for (const Tree::Node &n : halves.nodes)
+			for (int i = n.first; i < n.first + n.count; ++i)
+				boxOf[static_cast<size_t>(all[static_cast<size_t>(i)].second)] = n.box;
+		quick.build(again, false, 0.002f);
 	}
 
 	// How far a ray gets, at most far.
@@ -1219,35 +1516,15 @@ struct Rays
 		if (tri.empty())
 			return far; // all that is drawn is loose and shades nothing
 		const V3 inv = { 1.0f / (std::fabs(d.x) > 1e-7f ? d.x : 1e-7f), 1.0f / (std::fabs(d.y) > 1e-7f ? d.y : 1e-7f), 1.0f / (std::fabs(d.z) > 1e-7f ? d.z : 1e-7f) };
-		int stack[64], top = 0;
-		stack[top++] = 0;
-		while (top > 0)
-		{
-			const int id = stack[--top];
-			const Node &n = nodes[static_cast<size_t>(id)];
-			const float x0 = (n.lo.x - o.x) * inv.x, x1 = (n.hi.x - o.x) * inv.x, y0 = (n.lo.y - o.y) * inv.y, y1 = (n.hi.y - o.y) * inv.y, z0 = (n.lo.z - o.z) * inv.z, z1 = (n.hi.z - o.z) * inv.z;
-			if (std::max({ std::min(x0, x1), std::min(y0, y1), std::min(z0, z1), 0.0f }) > std::min({ std::max(x0, x1), std::max(y0, y1), std::max(z0, z1), far }))
-				continue;
-			if (n.count == 0)
-			{
-				stack[top++] = n.right;
-				stack[top++] = id + 1;
-				continue;
-			}
-			for (int i = n.first; i < n.first + n.count; ++i)
-			{
-				const auto &t = tri[static_cast<size_t>(i)];
-				const V3 e = t[1] - t[0], f = t[2] - t[0], p = cross(d, f);
-				const float det = dot(e, p);
-				if (std::fabs(det) < 1e-10f)
-					continue;
-				const V3 s = o - t[0], q = cross(s, e);
-				const float u = dot(s, p) / det, v = dot(d, q) / det, at = dot(f, q) / det;
-				if (u >= 0.0f && v >= 0.0f && u + v <= 1.0f && at > 0.0f && at < far)
-					far = at;
-			}
-		}
-		return far;
+		int32_t what = -1;
+		const float way = quick.cast(o, d, inv, far, what);
+		if (what < 0)
+			return far;
+		const Box &b = boxOf[static_cast<size_t>(what)];
+		const float x0 = (b.lo.x - o.x) * inv.x, x1 = (b.hi.x - o.x) * inv.x, y0 = (b.lo.y - o.y) * inv.y, y1 = (b.hi.y - o.y) * inv.y, z0 = (b.lo.z - o.z) * inv.z, z1 = (b.hi.z - o.z) * inv.z;
+		if (std::max({ std::min(x0, x1), std::min(y0, y1), std::min(z0, z1), 0.0f }) <= std::min({ std::max(x0, x1), std::max(y0, y1), std::max(z0, z1), way }))
+			return way;
+		return halves.cast(o, d, inv, far, what);
 	}
 };
 
@@ -1912,7 +2189,7 @@ void finish(std::vector<Texel> &px, std::vector<uint8_t> &covered, uint32_t size
 	out.size = out.materialSize = size;
 	out.color.clear();
 	out.material.clear();
-	for (const Level &l : levels)
+	for (Level &l : levels)
 	{
 		std::vector<uint8_t> c(l.px.size() * 4u), m(l.px.size() * 4u);
 		auto byte = [](float v) { return static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f)); };
@@ -1930,6 +2207,7 @@ void finish(std::vector<Texel> &px, std::vector<uint8_t> &covered, uint32_t size
 		}
 		out.color.push_back(std::move(c));
 		out.material.push_back(std::move(m));
+		l = {}; // (the largest is half a gigabyte)
 	}
 }
 
@@ -2002,7 +2280,7 @@ void makeSkin(int design, const Dress &dress, Picture &out)
 					tri.push_back(t);
 				}
 		}
-		rays[static_cast<size_t>(k)].build(0, static_cast<int>(tri.size()));
+		rays[static_cast<size_t>(k)].build();
 	}
 	std::array<V3, 40> sky;
 	for (size_t i = 0; i < sky.size(); ++i)
@@ -2172,12 +2450,16 @@ void makeSkin(int design, const Dress &dress, Picture &out)
 				covered[i] = 1u;
 			}
 	};
+	// (the largest first, or the last one left would keep all waiting)
+	std::vector<size_t> order(l.places.size());
+	std::iota(order.begin(), order.end(), size_t(0));
+	std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return l.places[a].w * l.places[a].h > l.places[b].w * l.places[b].h; });
 	std::atomic<size_t> next{ 0u };
 	auto work = [&] {
-		for (size_t c = next++; c < l.places.size() && !s_leave; c = next++)
-			chart(c);
+		for (size_t c = next++; c < order.size() && !s_leave; c = next++)
+			chart(order[c]);
 	};
-	together(std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u), work);
+	together(s_threads, work);
 	finish(px, covered, l.pixels, out);
 }
 
@@ -2591,7 +2873,7 @@ void compress(uint32_t size, std::vector<std::vector<uint8_t>> &levels)
 					block7(px, &to[(static_cast<size_t>(y) * n + x) * 16u]);
 				}
 		};
-		together(n > 64u ? std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u) : 1u, work);
+		together(n > 64u ? s_threads.load() : 1u, work);
 	}
 }
 }

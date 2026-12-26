@@ -30,6 +30,14 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__ARM_NEON) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
 
 namespace GeneralsX::Graphics::FamUpscale
 {
@@ -81,38 +89,176 @@ void parallelRows(uint32_t h, unsigned threads, F &&fn)
 		th.join();
 }
 
-template <uint32_t OC>
+// GeneralsX @performance Jarrod Strachan 26/12/2026 One pixel's sums with the processor's instructions for several numbers
+// at once; whole numbers throughout, so they are the same everywhere. a: the taps' inputs (null: outside the texture);
+// weights: NetLayer::paired. Two inputs are taken at a time; their weights lie one after the other, or (kSideBySide) in
+// turns for each output.
+using SumPixel = void (*)(const int16_t *const a[9], const int16_t *weights, uint32_t inputs, uint32_t outputs, int32_t *sums);
+
+#if defined(__ARM_NEON) || defined(_M_ARM64)
+template <uint32_t OUT>
+void sumOutputs(const int16_t *const a[9], const int16_t *weights, uint32_t inputs, uint32_t outputs, int32_t *sums)
+{
+	constexpr uint32_t kEights = OUT / 8u;
+	int32x4_t lo[kEights], hi[kEights];
+	for (uint32_t e = 0; e < kEights; ++e)
+		lo[e] = hi[e] = vdupq_n_s32(0);
+	for (uint32_t k = 0; k < 9u; ++k)
+	{
+		if (a[k] == nullptr)
+			continue;
+		const int16_t *w = weights + size_t(k) * inputs * outputs;
+		for (uint32_t c = 0; c < inputs; c += 2u, w += size_t(outputs) * 2u)
+		{
+			for (uint32_t i = 0; i < 2u; ++i)
+			{
+				const int16x8_t in = vdupq_n_s16(a[k][c + i]);
+				for (uint32_t e = 0; e < kEights; ++e)
+				{
+					const int16x8_t by = vld1q_s16(w + i * outputs + e * 8u);
+					lo[e] = vmlal_s16(lo[e], vget_low_s16(by), vget_low_s16(in));
+					hi[e] = vmlal_high_s16(hi[e], by, in);
+				}
+			}
+		}
+	}
+	for (uint32_t e = 0; e < kEights; ++e)
+	{
+		vst1q_s32(sums + e * 8u, lo[e]);
+		vst1q_s32(sums + e * 8u + 4u, hi[e]);
+	}
+}
+void sumPixel(const int16_t *const a[9], const int16_t *weights, uint32_t inputs, uint32_t outputs, int32_t *sums)
+{
+	if (outputs == 64u)
+		sumOutputs<64u>(a, weights, inputs, outputs, sums);
+	else
+		sumOutputs<48u>(a, weights, inputs, outputs, sums);
+}
+constexpr bool kSideBySide = false;
+SumPixel bestSum()
+{
+	return sumPixel;
+}
+#elif defined(__SSE2__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+#define FAM_AVX2
+#else
+#define FAM_AVX2 __attribute__((target("avx2")))
+#endif
+constexpr bool kSideBySide = true;
+int32_t pairOf(const int16_t *a)
+{
+	int32_t both;
+	std::memcpy(&both, a, sizeof(both));
+	return both;
+}
+void sumPixelSse(const int16_t *const a[9], const int16_t *weights, uint32_t inputs, uint32_t outputs, int32_t *sums)
+{
+	for (uint32_t o = 0; o < outputs; o += 16u)
+	{
+		__m128i s0 = _mm_setzero_si128(), s1 = s0, s2 = s0, s3 = s0;
+		for (uint32_t k = 0; k < 9u; ++k)
+		{
+			if (a[k] == nullptr)
+				continue;
+			const int16_t *w = weights + size_t(k) * inputs * outputs + size_t(o) * 2u;
+			for (uint32_t c = 0; c < inputs; c += 2u, w += size_t(outputs) * 2u)
+			{
+				const __m128i both = _mm_set1_epi32(pairOf(a[k] + c)), *at = reinterpret_cast<const __m128i *>(w);
+				s0 = _mm_add_epi32(s0, _mm_madd_epi16(both, _mm_loadu_si128(at)));
+				s1 = _mm_add_epi32(s1, _mm_madd_epi16(both, _mm_loadu_si128(at + 1)));
+				s2 = _mm_add_epi32(s2, _mm_madd_epi16(both, _mm_loadu_si128(at + 2)));
+				s3 = _mm_add_epi32(s3, _mm_madd_epi16(both, _mm_loadu_si128(at + 3)));
+			}
+		}
+		__m128i *to = reinterpret_cast<__m128i *>(sums + o);
+		_mm_storeu_si128(to, s0);
+		_mm_storeu_si128(to + 1, s1);
+		_mm_storeu_si128(to + 2, s2);
+		_mm_storeu_si128(to + 3, s3);
+	}
+}
+FAM_AVX2 void sumPixelAvx2(const int16_t *const a[9], const int16_t *weights, uint32_t inputs, uint32_t outputs, int32_t *sums)
+{
+	for (uint32_t o = 0; o < outputs; o += 16u)
+	{
+		__m256i s0 = _mm256_setzero_si256(), s1 = s0;
+		for (uint32_t k = 0; k < 9u; ++k)
+		{
+			if (a[k] == nullptr)
+				continue;
+			const int16_t *w = weights + size_t(k) * inputs * outputs + size_t(o) * 2u;
+			for (uint32_t c = 0; c < inputs; c += 2u, w += size_t(outputs) * 2u)
+			{
+				const __m256i both = _mm256_set1_epi32(pairOf(a[k] + c)), *at = reinterpret_cast<const __m256i *>(w);
+				s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(both, _mm256_loadu_si256(at)));
+				s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(both, _mm256_loadu_si256(at + 1)));
+			}
+		}
+		_mm256_storeu_si256(reinterpret_cast<__m256i *>(sums + o), s0);
+		_mm256_storeu_si256(reinterpret_cast<__m256i *>(sums + o) + 1, s1);
+	}
+}
+bool hasAvx2()
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+	int id[4] = {};
+	__cpuid(id, 0);
+	if (id[0] < 7)
+		return false;
+	__cpuid(id, 1);
+	if ((id[2] & (1 << 27)) == 0 || (_xgetbv(0) & 6u) != 6u) // (the system has to keep the wide registers, too)
+		return false;
+	__cpuidex(id, 7, 0);
+	return (id[1] & (1 << 5)) != 0;
+#else
+	return __builtin_cpu_supports("avx2") != 0;
+#endif
+}
+SumPixel bestSum()
+{
+	return hasAvx2() ? sumPixelAvx2 : sumPixelSse;
+}
+#else
+constexpr bool kSideBySide = true;
+void sumPixel(const int16_t *const a[9], const int16_t *weights, uint32_t inputs, uint32_t outputs, int32_t *sums)
+{
+	std::fill(sums, sums + outputs, 0);
+	for (uint32_t k = 0; k < 9u; ++k)
+	{
+		if (a[k] == nullptr)
+			continue;
+		const int16_t *w = weights + size_t(k) * inputs * outputs;
+		for (uint32_t c = 0; c < inputs; c += 2u, w += size_t(outputs) * 2u)
+			for (uint32_t o = 0; o < outputs; ++o)
+				sums[o] += int32_t(a[k][c]) * w[o * 2u] + int32_t(a[k][c + 1u]) * w[o * 2u + 1u];
+	}
+}
+SumPixel bestSum()
+{
+	return sumPixel;
+}
+#endif
+
+// (the inputs come in pairs: the texture's three with a zero)
 void runLayerRows(const NetLayer &L, const int16_t *src, int16_t *dst, int w, int h, uint32_t y0, uint32_t y1)
 {
-	const uint32_t IC = L.in;
-	int32_t acc[OC];
+	static const SumPixel s_sum = bestSum();
+	const uint32_t inputs = (L.in + 1u) & ~1u, outputs = L.out;
+	int32_t acc[64];
 	for (int y = int(y0); y < int(y1); ++y)
 		for (int x = 0; x < w; ++x)
 		{
-			std::memset(acc, 0, sizeof(acc));
-			for (int ky = 0; ky < 3; ++ky)
+			const int16_t *taps[9];
+			for (int k = 0; k < 9; ++k)
 			{
-				const int yy = y + ky - 1;
-				if (yy < 0 || yy >= h)
-					continue;
-				for (int kx = 0; kx < 3; ++kx)
-				{
-					const int xx = x + kx - 1;
-					if (xx < 0 || xx >= w)
-						continue;
-					const int16_t *a = src + (size_t(yy) * w + xx) * IC;
-					const int8_t *wk = L.weights.data() + size_t(ky * 3 + kx) * IC * OC;
-					for (uint32_t c = 0; c < IC; ++c)
-					{
-						const int32_t av = a[c];
-						const int8_t *wr = wk + size_t(c) * OC;
-						for (uint32_t oc = 0; oc < OC; ++oc)
-							acc[oc] += av * int32_t(wr[oc]);
-					}
-				}
+				const int xx = x + k % 3 - 1, yy = y + k / 3 - 1;
+				taps[k] = xx < 0 || xx >= w || yy < 0 || yy >= h ? nullptr : src + (size_t(yy) * w + xx) * inputs;
 			}
-			int16_t *o = dst + (size_t(y) * w + x) * OC;
-			for (uint32_t oc = 0; oc < OC; ++oc)
+			s_sum(taps, L.paired.data(), inputs, outputs, acc);
+			int16_t *o = dst + (size_t(y) * w + x) * outputs;
+			for (uint32_t oc = 0; oc < outputs; ++oc)
 			{
 				int64_t v = (L.bias[oc] + int64_t(acc[oc]) * L.mul[oc] + (int64_t(1) << (L.shift[oc] - 1))) >> L.shift[oc];
 				if (v < 0)
@@ -157,6 +303,13 @@ bool loadModel(const std::string &path)
 			readArray(f, L.shift, out) && readArray(f, L.slope, out) && readArray(f, L.bias, out);
 		for (uint32_t oc = 0; ok && oc < out; ++oc)
 			ok = L.shift[oc] >= 1 && L.shift[oc] <= 62;
+		// The weights once more as the processor's sums take them.
+		const uint32_t inputs = (in + 1u) & ~1u;
+		L.paired.assign(size_t(9) * inputs * out, 0);
+		for (uint32_t k = 0; ok && k < 9u; ++k)
+			for (uint32_t c = 0; c < in; ++c)
+				for (uint32_t oc = 0; oc < out; ++oc)
+					L.paired[kSideBySide ? (size_t(k) * inputs + (c & ~1u)) * out + size_t(oc) * 2u + (c & 1u) : (size_t(k) * inputs + c) * out + oc] = L.weights[(size_t(k) * in + c) * out + oc];
 		m.layers.push_back(std::move(L));
 	}
 	std::fseek(f, 0, SEEK_END);
@@ -199,15 +352,14 @@ bool runNetworkCPU(const Model &m, const int16_t *rgb, uint32_t w, uint32_t h, s
 {
 	if (!m.loaded)
 		return false;
-	std::vector<int16_t> a(rgb, rgb + size_t(w) * h * 3), b;
+	std::vector<int16_t> a(size_t(w) * h * 4), b;
+	for (size_t i = 0; i < size_t(w) * h; ++i)
+		std::copy(rgb + i * 3, rgb + i * 3 + 3, a.data() + i * 4);
 	for (const NetLayer &L : m.layers)
 	{
 		b.resize(size_t(w) * h * L.out);
 		parallelRows(h, threads, [&](uint32_t y0, uint32_t y1, unsigned) {
-			if (L.out == 64)
-				runLayerRows<64>(L, a.data(), b.data(), int(w), int(h), y0, y1);
-			else
-				runLayerRows<48>(L, a.data(), b.data(), int(w), int(h), y0, y1);
+			runLayerRows(L, a.data(), b.data(), int(w), int(h), y0, y1);
 		});
 		std::swap(a, b);
 	}
@@ -234,7 +386,9 @@ bool upscale2x(const uint8_t *rgba, uint32_t w, uint32_t h, std::vector<uint8_t>
 	// Each layer sees one pixel further, so with this margin every tile's middle comes out exactly
 	// as it would from the whole texture (which goes at once when it is small enough).
 	const uint32_t margin = uint32_t(s_model.layers.size());
-	const uint32_t tile = (w <= kTile + margin && h <= kTile + margin) ? std::max(w, h) : kTile;
+	// (larger tiles waste less on their margins, but keep a graphics card busy for longer)
+	const uint32_t most = gpu && fullSpeed && fullSpeed() ? kTile * 2u : kTile;
+	const uint32_t tile = (w <= most + margin && h <= most + margin) ? std::max(w, h) : most;
 	std::vector<int16_t> rgb, out48;
 	for (uint32_t ty = 0; ty < h; ty += tile)
 	{
@@ -462,29 +616,42 @@ bool enlarge4x(const uint8_t *rgba, uint32_t w, uint32_t h, bool wrap, bool useN
 namespace
 {
 
-// Box blur (radius r, edges repeated), whole numbers: out = round(mean).
+// Box blur (radius r, edges repeated), whole numbers: out = round(mean). Each sum is the one before with the next number
+// put in and the last taken out.
 void boxBlur(const std::vector<int32_t> &in, std::vector<int32_t> &out, uint32_t w, uint32_t h, int r)
 {
-	std::vector<int32_t> tmp(in.size());
-	const int32_t n = 2 * r + 1;
+	std::vector<int32_t> tmp(in.size()), sum(w, 0);
+	const int32_t n = 2 * r + 1, d = n * n;
 	for (uint32_t y = 0; y < h; ++y)
-		for (uint32_t x = 0; x < w; ++x)
+	{
+		const int32_t *from = in.data() + size_t(y) * w;
+		int32_t *to = tmp.data() + size_t(y) * w;
+		const auto at = [&](int x) { return from[std::clamp(x, 0, int(w) - 1)]; };
+		int32_t s = 0;
+		for (int k = -r; k <= r; ++k)
+			s += at(k);
+		for (int x = 0; x < int(w); ++x)
 		{
-			int32_t s = 0;
-			for (int k = -r; k <= r; ++k)
-				s += in[size_t(y) * w + uint32_t(std::clamp(int(x) + k, 0, int(w) - 1))];
-			tmp[size_t(y) * w + x] = s;
+			to[x] = s;
+			s += at(x + r + 1) - at(x - r);
 		}
+	}
 	out.assign(in.size(), 0);
-	for (uint32_t y = 0; y < h; ++y)
+	const auto row = [&](int y) { return tmp.data() + size_t(std::clamp(y, 0, int(h) - 1)) * w; };
+	for (int k = -r; k <= r; ++k)
+		for (uint32_t x = 0; x < w; ++x)
+			sum[x] += row(k)[x];
+	for (int y = 0; y < int(h); ++y)
+	{
+		int32_t *to = out.data() + size_t(y) * w;
+		const int32_t *next = row(y + r + 1), *last = row(y - r);
 		for (uint32_t x = 0; x < w; ++x)
 		{
-			int32_t s = 0;
-			for (int k = -r; k <= r; ++k)
-				s += tmp[size_t(uint32_t(std::clamp(int(y) + k, 0, int(h) - 1))) * w + x];
-			const int32_t d = n * n;
-			out[size_t(y) * w + x] = (s >= 0 ? s + d / 2 : s - d / 2) / d;
+			const int32_t s = sum[x];
+			to[x] = (s >= 0 ? s + d / 2 : s - d / 2) / d;
+			sum[x] = s + next[x] - last[x];
 		}
+	}
 }
 
 } // namespace
@@ -558,11 +725,13 @@ struct Queue
 		{
 			started = true;
 			std::thread(reader).detach();
-			std::thread(maker).detach();
+			std::thread(maker, false).detach();
+			std::thread(maker, true).detach();
 		}
 	}
 	static void reader();
-	static void maker();
+	static void maker(bool second);
+	std::atomic<bool> cardWorks{ false }; // the graphics card made the last one
 };
 
 Queue &queue()
@@ -873,7 +1042,7 @@ void Queue::reader()
 				std::lock_guard<std::mutex> lock(q.mutex);
 				q.make.push_back(job);
 			}
-			q.wakeMaker.notify_one();
+			q.wakeMaker.notify_all();
 		}
 		catch (const std::exception &e)
 		{
@@ -882,13 +1051,50 @@ void Queue::reader()
 	}
 }
 
+bool isFullSpeed()
+{
+	return nowMs() < s_fullSpeedUntil.load();
+}
+
+// The processor's part of one made ahead of use: the maps, compression, writing. Nothing is kept.
+void finishPrepared(Queue &q, Job &job, const std::string &dir, bool made, bool ready, std::chrono::steady_clock::time_point t0)
+{
+	try
+	{
+		if (made)
+		{
+			makeMaterialMaps(job.result.data(), job.width * 2, job.height * 2, job.maps);
+			writeCache(dir, job);
+		}
+	}
+	catch (const std::exception &e)
+	{
+		giveUp(q, job, e.what());
+		return;
+	}
+	job.seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
+	famUpscaleLogPrepared(job, ready);
+	job.rgba = {};
+	job.result = {};
+	job.maps = {};
+	job.state.store(1);
+	const std::lock_guard<std::mutex> lock(q.mutex);
+	q.prepareDone.fetch_add(1);
+	q.prepareActive.fetch_sub(1);
+	q.pending.fetch_sub(1);
+}
+
 // Making textures: those on screen, then those prepared ahead of use.
-void Queue::maker()
+// GeneralsX @performance Jarrod Strachan 26/12/2026 There are two of these: while the graphics card is at one's texture, the
+// other gets the next ready, so the card never waits. The second only helps when somebody waits for the prepared ones.
+// (Processor cores making some of their own next to it made it slower: they share its power and memory, and the surfaces
+// of the models need them.)
+void Queue::maker(bool second)
 {
 	lowerPriority();
 	Queue &q = queue();
 	const unsigned threads = std::max(1u, std::thread::hardware_concurrency() > 3 ? std::thread::hardware_concurrency() - 2 : 1u);
-	const std::function<bool()> fullSpeed = [] { return nowMs() < s_fullSpeedUntil.load(); };
+	const std::function<bool()> fullSpeed = isFullSpeed;
 	std::deque<std::future<void>> finishing;
 	for (;;)
 	{
@@ -896,7 +1102,10 @@ void Queue::maker()
 		std::string dir;
 		{
 			std::unique_lock<std::mutex> lock(q.mutex);
-			q.wakeMaker.wait(lock, [&q] { return !q.make.empty() || !q.prepare.empty(); });
+			if (second)
+				q.wakeMaker.wait(lock, [&q] { return q.cardWorks.load() && isFullSpeed() && !q.prepare.empty(); });
+			else
+				q.wakeMaker.wait(lock, [&q] { return !q.make.empty() || !q.prepare.empty(); });
 			// At full speed somebody is waiting for the prepared ones: those first.
 			const bool ahead = !q.prepare.empty() && (q.make.empty() || fullSpeed());
 			std::deque<std::shared_ptr<Job>> &from = ahead ? q.prepare : q.make;
@@ -913,11 +1122,16 @@ void Queue::maker()
 			if (job->cacheOnly)
 			{
 				// Ahead of use: into the cache (unless it got there meanwhile), then nothing kept. The
-				// processor's part (the maps, compression, writing) of a few textures runs side by
-				// side, while the graphics card gets on with the next.
+				// processor's part of a few textures runs side by side, while the graphics card gets on
+				// with the next.
 				std::error_code ec;
-				const bool ready = std::filesystem::exists(cachePath(dir, job->key), ec);
+				const bool ready = std::filesystem::exists(cachePath(dir, job->key), ec), fast = fullSpeed();
 				const bool made = !ready && upscale2x(job->rgba.data(), job->width, job->height, job->result, threads, true, &job->gpuTiles, &job->cpuTiles, fullSpeed);
+				if (made && fast)
+				{
+					q.cardWorks.store(job->cpuTiles == 0u);
+					q.wakeMaker.notify_all();
+				}
 				while (finishing.size() >= (fullSpeed() ? 4u : 1u))
 				{
 					finishing.front().wait();
@@ -926,31 +1140,9 @@ void Queue::maker()
 				finishing.emplace_back();
 				try
 				{
-					finishing.back() = std::async(std::launch::async, [job, dir, made, ready, t0, &q, fast = fullSpeed()] {
-						lowerPriority(fast);
-						try
-						{
-							if (made)
-							{
-								makeMaterialMaps(job->result.data(), job->width * 2, job->height * 2, job->maps);
-								writeCache(dir, *job);
-							}
-						}
-						catch (const std::exception &e)
-						{
-							giveUp(q, *job, e.what());
-							return;
-						}
-						job->seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count();
-						famUpscaleLogPrepared(*job, ready);
-						job->rgba = {};
-						job->result = {};
-						job->maps = {};
-						job->state.store(1);
-						std::lock_guard<std::mutex> lock(q.mutex);
-						q.prepareDone.fetch_add(1);
-						q.prepareActive.fetch_sub(1);
-						q.pending.fetch_sub(1);
+					finishing.back() = std::async(std::launch::async, [job, dir, made, ready, t0, &q, waitedFor = fullSpeed()] {
+						lowerPriority(waitedFor);
+						finishPrepared(q, *job, dir, made, ready, t0);
 					});
 				}
 				catch (...)
@@ -1051,7 +1243,7 @@ bool prepareInCache(std::vector<uint8_t> &&rgba, uint32_t width, uint32_t height
 		q.pending.fetch_add(1);
 		q.prepareQueued.fetch_add(1);
 	}
-	q.wakeMaker.notify_one();
+	q.wakeMaker.notify_all(); // (not every maker takes every one)
 	return true;
 }
 

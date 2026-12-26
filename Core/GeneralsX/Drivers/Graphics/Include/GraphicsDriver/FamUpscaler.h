@@ -33,6 +33,7 @@ struct NetLayer
 	uint32_t in = 0, out = 0;           // channels
 	int32_t clampMax = 16383;
 	std::vector<int8_t> weights;        // [ky][kx][in][out]
+	std::vector<int16_t> paired;        // the same as the processor's sums take them
 	std::vector<int32_t> mul, shift, slope; // [out]
 	std::vector<int64_t> bias;          // [out]
 };

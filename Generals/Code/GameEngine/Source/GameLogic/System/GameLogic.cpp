@@ -1896,60 +1896,51 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 	// now, while the loading screen shows, rather than as they first come on screen (rendering
 	// only: nothing here touches the game's objects or its random numbers). In network games
 	// the others would wait for us, so there the textures are only queued.
-	if( !isInShellGame() && TheGlobalData->isAiUpscaling() && TheDisplay )
-	{
-		// The textures the map has asked for so far (its terrain and the things on it); the
-		// rest are upscaled as they first come on screen, or by "Prepare All Textures". At most
-		// a few minutes here: anything left carries on in the background.
-		if( TheDisplay->famPrepareLoadedTextures() && !TheNetwork && m_loadScreen )
-		{
-			const UnsignedInt maxWaitMs = 180000;
-			const auto waitStart = std::chrono::steady_clock::now();
-			for( ;; )
-			{
-				UnsignedInt done = 0, queued = 0;
-				TheDisplay->famPrepareProgress( done, queued );
-				if( done >= queued )
-					break;
-				const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - waitStart ).count();
-				if( waited > (long long)maxWaitMs )
-				{
-					TheDisplay->famPrepareTimedOut();
-					break;
-				}
-				UnicodeString text;
-				text.format( TheGameText->fetch( "GUI:FAMUpgradingTextures" ).str(), (unsigned)done, (unsigned)queued );
-				m_loadScreen->setFamStatus( text );
-				// the bar runs on from where loading is (90%) towards the end as they finish
-				const Int span = LOAD_PROGRESS_END - 2 - LOAD_PROGRESS_POST_INITIAL_NETWORK_BUILDINGS;
-				updateLoadProgress( LOAD_PROGRESS_POST_INITIAL_NETWORK_BUILDINGS + (Int)((UnsignedInt)span * done / queued) );
-				std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
-			}
-			m_loadScreen->setFamStatus( UnicodeString::TheEmptyString );
-		}
-	}
-
 	// GeneralsX @feature Jarrod Strachan 23/12/2026 New Models: all this match can show is made ready before
 	// it starts, or units would change their looks in the middle of it (rendering only, as above). Seconds,
 	// but for what is painted for the first time ever: that is waited for too, except by the others
 	// in a network game.
-	if( !isInShellGame() && TheDisplay && m_loadScreen )
+	// GeneralsX @performance Jarrod Strachan 26/12/2026 Both at once: the graphics card upscales while the
+	// processor paints. They used to wait for each other.
+	if( !isInShellGame() && TheDisplay )
 	{
-		const UnsignedInt maxNetworkWaitMs = 15000;
-		const UnsignedInt total = TheDisplay->famPrepareModels();
+		// The textures the map has asked for so far (its terrain and the things on it); the rest
+		// are upscaled as they first come on screen, or by "Prepare All Textures". Usually a few
+		// seconds the first time a map is played; what is not done when the models are and half a
+		// minute is over carries on in the background.
+		const UnsignedInt maxTextureWaitMs = 30000, maxNetworkWaitMs = 15000;
+		const Bool textures = TheGlobalData->isAiUpscaling() && TheDisplay->famPrepareLoadedTextures();
+		const UnsignedInt total = m_loadScreen ? TheDisplay->famPrepareModels() : 0;
 		const auto waitStart = std::chrono::steady_clock::now();
-		while( const UnsignedInt left = TheDisplay->famModelsLeft() )
+		while( m_loadScreen )
 		{
+			UnsignedInt done = 0, queued = 0;
+			if( textures )
+				TheDisplay->famPrepareProgress( done, queued );
+			const UnsignedInt left = TheDisplay->famModelsLeft();
 			const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - waitStart ).count();
-			if( TheNetwork && waited > (long long)maxNetworkWaitMs )
+			const Bool texturesLeft = done < queued;
+			const Bool waitForTextures = texturesLeft && !TheNetwork && waited <= (long long)maxTextureWaitMs;
+			const Bool waitForModels = left > 0 && !(TheNetwork && waited > (long long)maxNetworkWaitMs);
+			if( !waitForTextures && !waitForModels )
+			{
+				if( texturesLeft && !TheNetwork )
+					TheDisplay->famPrepareTimedOut();
 				break;
+			}
 			UnicodeString text;
-			text.format( TheGameText->fetch( "GUI:FAMPreparingModels" ).str(), (unsigned)(total - left), (unsigned)total );
+			if( waitForModels )
+				text.format( TheGameText->fetch( "GUI:FAMPreparingModels" ).str(), (unsigned)(total - left), (unsigned)total );
+			else
+				text.format( TheGameText->fetch( "GUI:FAMUpgradingTextures" ).str(), (unsigned)done, (unsigned)queued );
 			m_loadScreen->setFamStatus( text );
-			updateLoadProgress( LOAD_PROGRESS_END - 2 );
+			// the bar runs on from where loading is (90%) towards the end as they finish (waiting, so there are some)
+			const Int span = LOAD_PROGRESS_END - 2 - LOAD_PROGRESS_POST_INITIAL_NETWORK_BUILDINGS;
+			updateLoadProgress( LOAD_PROGRESS_POST_INITIAL_NETWORK_BUILDINGS + (Int)((UnsignedInt)span * (done + total - left) / (queued + total)) );
 			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
 		}
-		m_loadScreen->setFamStatus( UnicodeString::TheEmptyString );
+		if( m_loadScreen )
+			m_loadScreen->setFamStatus( UnicodeString::TheEmptyString );
 	}
 
 	//put this here somewhat randomly.

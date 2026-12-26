@@ -8,12 +8,14 @@
 #   --publish     make it the version everybody gets, and keep its symbols in the source repository. Without it, it is a draft
 #                 that only the owner of the repository sees.
 # FAM_WHATS_NEW=file.md: what is new, for the top of the release's page
+# FAM_ALL_FILES=1: this release holds every file itself, so that earlier ones can be taken down. Otherwise it points to them for
+#                  what has not changed.
 set -euo pipefail
 
 REPO=${FAM_UPDATE_REPO:-jarrodstrachan96/FireAndManoeuvre}
 SOURCE_REPO=${FAM_SOURCE_REPO:-jarrodstrachan96/fire-and-manoeuvre} # (private)
 LIST=FireAndManoeuvre-files.txt
-[ $# -ge 2 ] || { sed -n '3,10p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '3,13p' "$0"; exit 2; }
 VERSION=$1
 PACKAGE=$2
 DRAFT=--draft
@@ -44,7 +46,7 @@ for private in "$EMAIL" "$HOME/"; do
 	fi
 done
 
-gh release download --repo "$REPO" --pattern "$LIST" --dir "$WORK/previous" 2> /dev/null || echo "(no earlier version: all files are new)"
+[ -n "${FAM_ALL_FILES:-}" ] || gh release download --repo "$REPO" --pattern "$LIST" --dir "$WORK/previous" 2> /dev/null || echo "(no earlier version: all files are new)"
 python3 "$HERE/make_update.py" --package "$WORK/game" --version "$VERSION" --release "v$VERSION" --out "$WORK/out" --previous "$WORK/previous/$LIST"
 [ "$(find "$WORK/out" -type f | wc -l)" -le 990 ] || { echo "too many files for one release"; exit 1; }
 cp "$WORK/game/PlayFireAndManoeuvre.exe" "$WORK/out/PlayFireAndManoeuvre.exe"

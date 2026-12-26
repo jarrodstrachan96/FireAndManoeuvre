@@ -117,8 +117,12 @@ int pictures();
 bool isMadeAhead(int picture); // before a match asks for it: all but those in the snow and the scenery
 std::string pictureName(int picture);
 void makePicture(int picture, Picture &out);
-// Whether what this thread makes from here on may wait for the game, and the threads it takes on to help.
-void workInBackground(bool background);
+// How this thread works from here on, and the threads it takes on to help: a match is being played; the game leaves most of
+// the processor to spare (the menu); somebody waits.
+enum class Pace { Gentle, Spare, Hurry };
+void setPace(Pace pace);
+// How many threads each picture is made with (from now on, by all who make one).
+void useThreads(unsigned each);
 // The game is closing: a picture being made is left as it is, and is worth nothing.
 void leaveUnfinished();
 // As above, uncompressed: color is BGRA, material as large as color.
