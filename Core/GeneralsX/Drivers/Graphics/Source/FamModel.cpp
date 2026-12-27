@@ -1097,7 +1097,7 @@ std::unique_ptr<Layout> lay(const Design &design)
 		float area = 0.0f;
 		for (size_t i = 0; i < charts; ++i)
 			area += l.metres[i].x * l.metres[i].y * fine[i] * fine[i];
-		const auto place = [&](const int side) { // how many points a metre gets
+		const auto place = [&](const int side) { // how many points a metre gets; 0: there is no room for all
 			for (float density = 900.0f; density > 1.0f; density *= 0.96f) // (coarse before not at all)
 			{
 				if (density * density * area > static_cast<float>(side) * static_cast<float>(side))
@@ -1137,11 +1137,14 @@ std::unique_ptr<Layout> lay(const Design &design)
 			return 0.0f;
 		};
 		// The smallest that has twice what is needed, as far as the design goes. Half of that is shown.
+		// GeneralsX @bugfix Jarrod Strachan 27/12/2026 And further, until everything has its place: the hundreds of leaves of a
+		// hedge did not all fit, and those left over were painted in front of the picture's memory, which ended the game.
 		for (l.pixels = std::min(256u, design.pixels);; l.pixels *= 2u)
 		{
-			const bool plenty = place(static_cast<int>(l.pixels)) * l.metre >= 2.0f * enough(design);
+			const float density = place(static_cast<int>(l.pixels));
+			const bool plenty = density * l.metre >= 2.0f * enough(design);
 			l.kept = plenty ? l.pixels / 2u : l.pixels;
-			if (plenty || l.pixels >= design.pixels)
+			if (plenty || (density > 0.0f && l.pixels >= design.pixels))
 				break;
 		}
 
@@ -3209,6 +3212,11 @@ static uint32_t materialPixels(int picture, uint32_t size)
 	if (picture < 0)
 		return picture == kLeaves ? 4u : 512u;
 	return size > 1024u || designs()[static_cast<size_t>(designOf(picture))].structure ? size / 2u : size;
+}
+
+uint32_t paintedSize(int design)
+{
+	return layout(design).pixels;
 }
 
 uint64_t bytesOf(int picture, uint32_t most)

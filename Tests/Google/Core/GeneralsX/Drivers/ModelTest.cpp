@@ -53,6 +53,7 @@ TEST(FamModel, EveryDesignIsWellFormed)
 			std::set<std::string> names;
 			const std::string called = FamModel::name(design);
 			const bool column = called == "cmtsingmatanks" || called == "inf4brg_skn"; // two dozen in one model
+			const float painted = static_cast<float>(FamModel::paintedSize(design));
 			size_t triangles = 0, wrong = 0, all = 0;
 			float area = 0.0f, inside = 0.0f; // of the faces, and of those turned the wrong way
 			for (const FamModel::Part &p : parts)
@@ -73,6 +74,9 @@ TEST(FamModel, EveryDesignIsWellFormed)
 					ASSERT_NEAR(n, 1.0f, 0.01f) << p.name;
 					if (p.surface == FamModel::Skin || p.surface == FamModel::Light)
 						ASSERT_TRUE(v.uv[0] > 0.0f && v.uv[0] < 1.0f && v.uv[1] > 0.0f && v.uv[1] < 1.0f) << p.name;
+					// What found no room lies in the corner; round every face there is a margin of four points.
+					if (look.wear == FamModel::Whole && (p.surface == FamModel::Skin || p.surface == FamModel::Light))
+						ASSERT_TRUE(std::min(v.uv[0], v.uv[1]) * painted > 3.9f && std::max(v.uv[0], v.uv[1]) * painted < painted - 3.9f) << p.name;
 				}
 				for (size_t i = 0; i + 2 < p.index.size(); i += 3)
 				{

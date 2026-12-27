@@ -79,6 +79,7 @@ const char *name(int design);
 int find(const char *model, Look &look);
 bool isStructure(int design);
 bool isTree(int design); // trees are part of it, on kLeaves; the game's own were pictures to be seen through
+uint32_t paintedSize(int design); // its skin is painted so many points wide and high: every face well inside
 bool isSoldier(int design); // all its parts are one skin over the skeleton, but those that follow others
 
 // team: red, green, blue 0..1; treadPerUnit: how much of the track's picture passes per unit of
