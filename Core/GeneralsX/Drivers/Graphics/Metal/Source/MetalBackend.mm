@@ -1247,6 +1247,12 @@ struct MetalBackend::Impl
 	// Asks the GPU to time the render pass described by rpd.
 	void perfAttach(MTLRenderPassDescriptor *rpd, const char *label)
 	{
+#ifndef __OBJC__
+		if (rpd)
+		{
+			rpd->label = label; // (on Vulkan: the pass that a crash report names)
+		}
+#endif
 		if (!perfChecked)
 		{
 			perfInit();

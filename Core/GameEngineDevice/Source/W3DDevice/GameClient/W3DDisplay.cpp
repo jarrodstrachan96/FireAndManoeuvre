@@ -138,6 +138,7 @@ static void drawFramerateBar();
 #include "WW3D2/meshmdl.h"
 #include "WW3D2/rddesc.h"
 #include "WWLib/TARGA.h"
+#include "MiniDumper/CrashReport.h"
 
 #include "GameLogic/ScriptEngine.h"		// For TheScriptEngine - jkmcd
 #include "GameLogic/GameLogic.h"
@@ -2231,7 +2232,12 @@ void W3DDisplay::draw()
 
 	// GeneralsX @bugfix Jarrod Strachan 26/12/2026 The picture used to stand still for good, with the sound going on
 	if (GeneralsX::Graphics::isGraphicsCardLost())
+	{
+		// GeneralsX @feature Jarrod Strachan 27/12/2026 With all that the card tells of it, or the report leaves us guessing
+		for (const auto &fact : GeneralsX::Graphics::getGraphicsCardLostFacts())
+			CrashReport::fact(fact.first.c_str(), fact.second.c_str());
 		RELEASE_CRASH("The graphics card stopped answering, so the game cannot go on. This happens when the graphics driver is updated or restarted.");
+	}
 
 	// TheSuperHackers @feature bobtista 10/07/2026 Show messages for screenshots finished by the screenshot thread.
 	W3D_UpdateScreenshotMessages();

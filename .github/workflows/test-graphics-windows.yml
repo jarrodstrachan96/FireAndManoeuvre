@@ -79,6 +79,7 @@ jobs:
           $tests = [ordered]@{
             enhanced_day   = @{ DRIVER = "enhanced"; RT = "0"; SCREENDUMP = "1"; DUMPAT = "6" }
             enhanced_night = @{ DRIVER = "enhanced"; RT = "3"; HOUR = "night"; MANYLIGHTS = "1"; SMOKY = "20"; SCREENDUMP = "1"; DUMPAT = "4" }
+            enhanced_freed = @{ DRIVER = "enhanced"; RT = "0"; TANKS = "1"; MAT = "1"; TERRTEX = "1"; TERRPS = "1"; FREED = "1"; SCREENDUMP = "1"; DUMPAT = "6" }
             best_there_is  = @{ RT = "0"; SCREENDUMP = "1"; DUMPAT = "6" }
             d3d11          = @{ DRIVER = "d3d11"; RT = "0"; DUMPAT = "6" }
           }

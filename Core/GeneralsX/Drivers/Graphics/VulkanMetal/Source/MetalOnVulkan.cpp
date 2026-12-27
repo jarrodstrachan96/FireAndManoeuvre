@@ -84,7 +84,8 @@ using GeneralsX::Graphics::VulkanMetal::ShaderVarying;
 	X(vkDestroyDescriptorSetLayout) X(vkDestroyPipelineLayout)
 #define VK_OPTIONAL_CALLS(X) \
 	X(vkCmdPushDescriptorSetKHR) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
-	X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR)
+	X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) X(vkGetDeviceFaultInfoEXT) X(vkCmdSetCheckpointNV) \
+	X(vkGetQueueCheckpointDataNV)
 
 namespace
 {
@@ -100,12 +101,23 @@ constexpr VkPipelineStageFlags kShaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | 
 
 std::atomic<bool> s_cardLost{ false }; // the driver was restarted or updated: nothing can be drawn any more
 
+// GeneralsX @feature Jarrod Strachan 27/12/2026 For the crash report: which call noticed it first, and how long after the last work
+// that was finished. Some two seconds mean that Windows gave up waiting for the card, less that it was given something wrong.
+std::atomic<const char *> s_lostIn{ nullptr };
+std::atomic<int64_t> s_lastFinished{ 0 }, s_lostAt{ 0 };
+int64_t nowMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 bool ok(VkResult r, const char *what)
 {
 	if (r == VK_SUCCESS)
 		return true;
 	if (r == VK_ERROR_DEVICE_LOST)
+	{
+		const char *nobody = nullptr;
+		if (s_lostIn.compare_exchange_strong(nobody, what))
+			s_lostAt = nowMs();
 		s_cardLost = true;
+	}
 	static std::atomic<int> said{ 0 };
 	if (said.fetch_add(1) < 40)
 	{
@@ -126,6 +138,7 @@ struct Card
 	uint32_t family = ~0u;
 	uint64_t memory = 0u;
 	bool usable = false, rayTracing = false, pushDescriptors = false, portability = false;
+	bool tellsFaults = false, tellsPlace = false; // what went wrong, and in which pass, should it stop answering
 	uint32_t scratchAlignment = 256u;
 	std::string missing; // what it lacks of all that is needed
 };
@@ -151,6 +164,16 @@ uint64_t pretended(uint64_t size)
 {
 	static const uint64_t s_most = []() { const char *is = std::getenv("FAM_PRETEND_MEMORY"); return is ? std::strtoull(is, nullptr, 10) << 20 : 0ull; }();
 	return s_most ? (std::min)(size, s_most) : size;
+}
+
+// FAM_PRETEND_LOST=300: as if the graphics card stopped answering after so many pieces of work.
+constexpr const char *kPretendedLoss = "a pretended loss";
+void pretendLoss()
+{
+	static const uint64_t s_after = []() { const char *is = std::getenv("FAM_PRETEND_LOST"); return is ? std::strtoull(is, nullptr, 10) : 0ull; }();
+	static uint64_t s_done = 0u; // (only the thread that waits for the work comes here)
+	if (s_after && ++s_done == s_after)
+		ok(VK_ERROR_DEVICE_LOST, kPretendedLoss);
 }
 
 Card examine(VkPhysicalDevice device)
@@ -207,6 +230,14 @@ Card examine(VkPhysicalDevice device)
 	VkPhysicalDeviceVulkan13Features v13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
 	VkPhysicalDeviceVulkan12Features v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &v13 };
 	VkPhysicalDeviceFeatures2 f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12 };
+	VkPhysicalDeviceFaultFeaturesEXT faults = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT };
+	if (has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+	{
+		VkPhysicalDeviceFeatures2 asked = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &faults };
+		vkGetPhysicalDeviceFeatures2(device, &asked);
+	}
+	c.tellsFaults = faults.deviceFault == VK_TRUE;
+	c.tellsPlace = has(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 	const bool rays = has(VK_KHR_RAY_QUERY_EXTENSION_NAME) && has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
 	if (rays)
 		v13.pNext = &structures;
@@ -898,6 +929,9 @@ void Gpu::land()
 		}
 		if (!ok(vkWaitForFences(device, 1u, &one.first->fence, VK_TRUE, ~0ull), "vkWaitForFences"))
 			one.second->failed = true;
+		else if (!s_cardLost)
+			s_lastFinished = nowMs();
+		pretendLoss();
 		uint64_t times[2] = {};
 		if (one.first->times && vkGetQueryPoolResults(device, one.first->times, 0u, 2u, sizeof(times), times, 8u, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
 		{
@@ -1061,6 +1095,14 @@ bool Gpu::open(uint32_t which)
 		extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
 	if (card.portability)
 		extensions.push_back("VK_KHR_portability_subset");
+	VkPhysicalDeviceFaultFeaturesEXT faults = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, f.pNext, VK_TRUE, VK_FALSE };
+	if (card.tellsFaults)
+	{
+		extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+		f.pNext = &faults;
+	}
+	if (card.tellsPlace)
+		extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 	const float priority = 1.0f;
 	VkDeviceQueueCreateInfo q = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0u, card.family, 1u, &priority };
 	VkDeviceCreateInfo info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f, 0u, 1u, &q };
@@ -1860,7 +1902,9 @@ struct MTLRenderCommandEncoder::State
 	struct Side
 	{
 		std::array<Place, 8> buffers = {};
-		std::array<const VkImageOfTexture *, 30> textures = {};
+		// GeneralsX @bugfix Jarrod Strachan 27/12/2026 Held, as Metal does it: the game may let go of a texture while a pass is
+		// drawn, and what was left here then pointed at freed memory, out of which the driver was given an image to read.
+		std::array<id<MTLTexture>, 30> textures;
 		std::array<VkSampler, 8> samplers = {};
 		uint32_t dirtyBuffers = ~0u, dirtyTextures = ~0u, dirtySamplers = ~0u;
 	};
@@ -1917,6 +1961,13 @@ void colorEnds(const VkPartsOfCommandBuffer &v, const id<MTLTexture> &t, NSUInte
 		i.ours ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT) : 0u);
 }
 } // namespace
+
+// Leaves the name of a pass (which must last) where the card can be asked for it, should it stop in there.
+static void passesHere(VkCommandBuffer cb, const char *name)
+{
+	if (vkCmdSetCheckpointNV)
+		vkCmdSetCheckpointNV(cb, name);
+}
 
 id<MTLRenderCommandEncoder> MTLCommandBuffer::renderCommandEncoderWithDescriptor(const id<MTLRenderPassDescriptor> &d)
 {
@@ -2002,6 +2053,7 @@ id<MTLRenderCommandEncoder> MTLCommandBuffer::renderCommandEncoderWithDescriptor
 	const MTLRenderPassSampleBufferAttachmentDescriptor &time = d->sampleBufferAttachments[0];
 	if (time.sampleBuffer && time.startOfVertexSampleIndex != MTLCounterDontSample)
 		vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, reinterpret_cast<VkQueryPool>(time.sampleBuffer->vk), static_cast<uint32_t>(time.startOfVertexSampleIndex));
+	passesHere(s.cb, d->label ? d->label : "drawing");
 	info.renderArea = s.area;
 	info.layerCount = 1u;
 	info.pColorAttachments = colors.data();
@@ -2041,6 +2093,8 @@ void MTLRenderCommandEncoder::endEncoding()
 			kDepthStages, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, kShaders | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
 	s->pass = nil;
 	s->pipeline = nil;
+	for (State::Side &x : s->side)
+		x.textures.fill(nil);
 	s->owner = nil;
 }
 
@@ -2122,10 +2176,9 @@ void MTLRenderCommandEncoder::State::setTexture(int which, const id<MTLTexture> 
 {
 	if (index >= side[which].textures.size())
 		return;
-	const VkImageOfTexture *v = t ? t->vk.get() : nullptr;
-	if (side[which].textures[index] == v)
+	if (side[which].textures[index] == t)
 		return;
-	side[which].textures[index] = v;
+	side[which].textures[index] = t;
 	side[which].dirtyTextures |= 1u << index;
 }
 
@@ -2261,7 +2314,8 @@ bool MTLRenderCommandEncoder::State::prepare(MTLPrimitiveType type)
 			if (!all && !(x.dirtyTextures & bit))
 				continue;
 			x.dirtyTextures &= ~bit;
-			const VkImageOfTexture *t = x.textures[q.b.slot];
+			const id<MTLTexture> &given = x.textures[q.b.slot];
+			const VkImageOfTexture *t = given ? given->vk.get() : nullptr;
 			if (!t || !t->read)
 				t = (q.b.volume ? g.none3D : (q.b.integer ? g.noneUint : g.none2D))->vk.get();
 			images[n] = { VK_NULL_HANDLE, t->read, t->rest };
@@ -2408,6 +2462,7 @@ id<MTLBlitCommandEncoder> MTLCommandBuffer::blitCommandEncoder()
 	e->owner = this;
 	e->open = true;
 	everythingWaits(vk->cb);
+	passesHere(vk->cb, "copying");
 	return e;
 }
 MTLBlitCommandEncoder::~MTLBlitCommandEncoder()
@@ -2682,6 +2737,7 @@ id<MTLComputeCommandEncoder> MTLCommandBuffer::computeCommandEncoder()
 	e->owner = this;
 	e->open = true;
 	everythingWaits(vk->cb);
+	passesHere(vk->cb, "enlarging a texture");
 	return e;
 }
 MTLComputeCommandEncoder::~MTLComputeCommandEncoder()
@@ -2773,6 +2829,7 @@ id<MTLAccelerationStructureCommandEncoder> MTLCommandBuffer::accelerationStructu
 	e->owner = this;
 	e->open = true;
 	everythingWaits(vk->cb);
+	passesHere(vk->cb, "ray tracing, building the scene");
 	return e;
 }
 MTLAccelerationStructureCommandEncoder::~MTLAccelerationStructureCommandEncoder()
@@ -2920,6 +2977,70 @@ id<NSArray<id<MTLDevice>>> MTLCopyAllDevices()
 	return list;
 }
 bool famIsCardLost() { return s_cardLost; }
+
+// Name and value of each thing that is known of it.
+std::vector<std::pair<std::string, std::string>> famCardLostFacts()
+{
+	std::vector<std::pair<std::string, std::string>> facts;
+	Gpu *g = Gpu::get();
+	const char *in = s_lostIn;
+	if (!g || !in)
+		return facts;
+	char text[128];
+	const int64_t before = s_lastFinished ? s_lostAt - s_lastFinished : -1;
+	std::snprintf(text, sizeof(text), "%s, %lld ms after the last finished work", in, static_cast<long long>(before));
+	facts.emplace_back("card stopped in", text);
+	if (vkGetDeviceFaultInfoEXT && in != kPretendedLoss) // (may only be asked of a card that is lost)
+	{
+		VkDeviceFaultCountsEXT counts = { VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+		if (vkGetDeviceFaultInfoEXT(g->device, &counts, nullptr) == VK_SUCCESS)
+		{
+			counts.vendorBinarySize = 0u;
+			std::vector<VkDeviceFaultAddressInfoEXT> places(counts.addressInfoCount);
+			std::vector<VkDeviceFaultVendorInfoEXT> more(counts.vendorInfoCount);
+			VkDeviceFaultInfoEXT info = { VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+			info.pAddressInfos = places.data();
+			info.pVendorInfos = more.data();
+			if (const VkResult r = vkGetDeviceFaultInfoEXT(g->device, &counts, &info); r == VK_SUCCESS || r == VK_INCOMPLETE)
+			{
+				facts.emplace_back("the driver says", info.description[0] ? info.description : "nothing");
+				std::string all;
+				for (uint32_t i = 0u; i < counts.addressInfoCount && i < 3u; ++i)
+				{
+					std::snprintf(text, sizeof(text), "%skind %d at 0x%llx", i ? ", " : "", static_cast<int>(places[i].addressType),
+						static_cast<unsigned long long>(places[i].reportedAddress));
+					all += text;
+				}
+				if (!all.empty())
+					facts.emplace_back("wrong address", all);
+				if (counts.vendorInfoCount)
+				{
+					std::snprintf(text, sizeof(text), "%.60s (%llu, %llu)", more[0].description, static_cast<unsigned long long>(more[0].vendorFaultCode),
+						static_cast<unsigned long long>(more[0].vendorFaultData));
+					facts.emplace_back("and", text);
+				}
+			}
+		}
+	}
+	if (vkGetQueueCheckpointDataNV)
+	{
+		const std::lock_guard<std::recursive_mutex> lock(g->mutex);
+		uint32_t n = 0u;
+		vkGetQueueCheckpointDataNV(g->queue, &n, nullptr);
+		std::vector<VkCheckpointDataNV> at(n, VkCheckpointDataNV{ VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV });
+		if (n)
+			vkGetQueueCheckpointDataNV(g->queue, &n, at.data());
+		for (uint32_t i = 0u; i < n; ++i)
+		{
+			const char *name = static_cast<const char *>(at[i].pCheckpointMarker);
+			if (name && at[i].stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
+				facts.emplace_back("last pass begun", name);
+			else if (name && at[i].stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT)
+				facts.emplace_back("last pass done with", name);
+		}
+	}
+	return facts;
+}
 uint64_t MTLDevice::currentAllocatedSize() const
 {
 	Gpu *g = Gpu::get();

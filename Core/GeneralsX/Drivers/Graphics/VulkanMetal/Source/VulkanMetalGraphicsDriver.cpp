@@ -29,10 +29,13 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 // MetalOnVulkan.cpp
 std::string famWhyNoDevice();
 bool famIsCardLost();
+std::vector<std::pair<std::string, std::string>> famCardLostFacts();
 
 namespace GeneralsX
 {
@@ -122,7 +125,8 @@ const GraphicsDriverDescriptor &getDriverDescriptor()
 		nullptr,
 		&canSubmitFrameImpl,
 		&getLastErrorImpl,
-		&famIsCardLost
+		&famIsCardLost,
+		&famCardLostFacts
 	};
 	return kDescriptor;
 }

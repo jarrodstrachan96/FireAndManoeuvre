@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct IDirect3D8;
@@ -117,6 +118,7 @@ struct GraphicsDriverDescriptor
 	bool (*canSubmitFrame)();                     // Optional per-frame submit gate (nullptr = always true)
 	const char *(*getLastError)();                // Optional diagnostic message from last failure (nullptr = none)
 	bool (*isCardLost)() = nullptr;               // Optional: the graphics card stopped answering for good (nullptr = never)
+	std::vector<std::pair<std::string, std::string>> (*cardLostFacts)() = nullptr; // Optional: name and value of all that is known of that
 };
 
 /**
@@ -185,6 +187,11 @@ bool canSubmitFrame();
  * The graphics card stopped answering (its driver was restarted or updated) and the active driver cannot go on.
  */
 bool isGraphicsCardLost();
+
+/**
+ * What is known of why the graphics card stopped answering, as names and values for a crash report.
+ */
+std::vector<std::pair<std::string, std::string>> getGraphicsCardLostFacts();
 
 /**
  * Return the lowercase identifier of the active or resolved graphics driver.

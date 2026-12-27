@@ -443,6 +443,13 @@ bool isGraphicsCardLost()
 	return s_activeDriver && s_activeDriver->isCardLost && s_activeDriver->isCardLost();
 }
 
+std::vector<std::pair<std::string, std::string>> getGraphicsCardLostFacts()
+{
+	if (s_activeDriver && s_activeDriver->cardLostFacts)
+		return s_activeDriver->cardLostFacts();
+	return {};
+}
+
 const char *getActiveGraphicsDriverName()
 {
 	if (s_activeDriver) {

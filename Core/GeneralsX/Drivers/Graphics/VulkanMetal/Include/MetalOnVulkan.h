@@ -650,6 +650,7 @@ struct MTLRenderPassDescriptor final : NSObject
 	MTLRenderPassDepthAttachmentDescriptor depthAttachment;
 	MTLRenderPassStencilAttachmentDescriptor stencilAttachment;
 	std::array<MTLRenderPassSampleBufferAttachmentDescriptor, 1> sampleBufferAttachments;
+	const char *label = nullptr; // (Metal has none) its name in a crash report; must last
 	static id<MTLRenderPassDescriptor> renderPassDescriptor() { return new MTLRenderPassDescriptor; }
 };
 
