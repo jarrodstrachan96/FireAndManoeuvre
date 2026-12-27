@@ -34,7 +34,7 @@ jobs:
         run: |
           cmake -S . -B build/scene -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSAGE_SCENE_TEST_ONLY=ON -DSAGE_USE_SDL3=ON \
             -DSAGE_GFX_VULKAN_METAL=ON -DSAGE_GFX_DXVK=OFF -DSAGE_GFX_OPENGL=OFF -DSAGE_GFX_VULKAN=OFF
-          cmake --build build/scene --target scene_test -- -k 0
+          cmake --build build/scene --target scene_test lifetime_test -- -k 0
 
       - name: Draw
         run: |
@@ -58,6 +58,10 @@ jobs:
           draw freed_while_drawn RT=0 TANKS=1 MAT=1 TERRTEX=1 TERRPS=1 FREED=1
           draw card_lost RT=0 FAM_PRETEND_LOST=20
           grep -q "card stopped in: a pretended loss" pictures/card_lost.log || { echo "a lost card is not told of"; bad=1; }
+          echo "== lifetime"
+          timeout 600 xvfb-run -a $(find build/scene -name lifetime_test -type f) > pictures/lifetime.log 2>&1 || { echo "it failed"; bad=1; }
+          cut -c1-400 pictures/lifetime.log | head -40
+          if grep -qi "in use\|vkDestroyImage\|vkFreeMemory" pictures/lifetime.log; then echo "something is destroyed too early"; bad=1; fi
           python3 -c "
           import glob
           from PIL import Image, ImageStat

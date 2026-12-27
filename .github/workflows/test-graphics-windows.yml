@@ -56,7 +56,7 @@ jobs:
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL -DVCPKG_MANIFEST_MODE=OFF -DVCPKG_TARGET_TRIPLET=x64-windows `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
           if ($LASTEXITCODE -ne 0) { throw "configure failed" }
-          cmake --build build/scene --target scene_test -- -k 0
+          cmake --build build/scene --target scene_test lifetime_test -- -k 0
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
 
       - name: Draw
@@ -96,6 +96,11 @@ jobs:
             if (-not (Test-Path "pictures\$name.bmp")) { Write-Host "no picture"; $bad = 1 }
             foreach ($k in $set.Keys) { Remove-Item "env:$k" }
           }
+          $life = Get-ChildItem build/scene -Recurse -Filter lifetime_test.exe | Select-Object -First 1
+          Copy-Item $life.FullName $exe.DirectoryName -Force -ErrorAction SilentlyContinue
+          Write-Host "== lifetime"
+          & "$($exe.DirectoryName)\lifetime_test.exe" 2>&1 | Select-Object -First 40
+          if ($LASTEXITCODE -ne 0) { Write-Host "stopped with $LASTEXITCODE"; $bad = 1 }
           exit $bad
 
       - name: Upload

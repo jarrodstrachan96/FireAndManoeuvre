@@ -43,6 +43,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -127,6 +128,107 @@ bool ok(VkResult r, const char *what)
 	return false;
 }
 
+// GeneralsX @feature Jarrod Strachan 27/12/2026 For the crash report: which picture or buffer is at an address in the card's
+// memory, or was until a moment ago. The driver tells where it puts each (VK_EXT_device_address_binding_report).
+class Places
+{
+public:
+	void name(uint64_t object, const char *format, ...)
+	{
+		if (!on)
+			return;
+		char text[96];
+		va_list a;
+		va_start(a, format);
+		std::vsnprintf(text, sizeof(text), format, a);
+		va_end(a);
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		m_names[object] = text;
+	}
+	void forget(uint64_t object)
+	{
+		if (!on)
+			return;
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		m_names.erase(object);
+	}
+	void put(uint64_t object, VkObjectType type, uint64_t at, uint64_t size)
+	{
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		const auto called = m_names.find(object);
+		m_there[{ at, object }] = { at, size, object, type, 0, called != m_names.end() ? called->second : std::string() };
+	}
+	void taken(uint64_t object, uint64_t at)
+	{
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		const auto it = m_there.find({ at, object });
+		if (it == m_there.end())
+			return;
+		Place p = std::move(it->second);
+		m_there.erase(it);
+		p.gone = nowMs();
+		m_gone.push_back(std::move(p));
+		if (m_gone.size() > 4000u)
+			m_gone.pop_front();
+	}
+	// Up to three, those of ours first. (The report has room for some 130 letters of each.)
+	std::vector<std::string> at(uint64_t address, int64_t when)
+	{
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		std::vector<std::string> ours, others;
+		const auto tell = [&](const Place &p)
+		{
+			if (address < p.at || address - p.at >= p.size)
+				return;
+			char text[192];
+			int n = p.name.empty() ? std::snprintf(text, sizeof(text), "something of kind %d", static_cast<int>(p.type)) : std::snprintf(text, sizeof(text), "%s", p.name.c_str());
+			n += std::snprintf(text + n, sizeof(text) - n, ", %llu of %llu in", static_cast<unsigned long long>(address - p.at), static_cast<unsigned long long>(p.size));
+			if (p.gone)
+				std::snprintf(text + n, sizeof(text) - n, ", let go %lld ms before", static_cast<long long>(when - p.gone));
+			(p.name.empty() ? others : ours).push_back(text);
+		};
+		for (const auto &x : m_there)
+			tell(x.second);
+		for (auto p = m_gone.rbegin(); p != m_gone.rend(); ++p)
+			tell(*p);
+		ours.insert(ours.end(), others.begin(), others.end());
+		if (ours.empty())
+			ours.push_back("nothing that is known");
+		if (ours.size() > 3u)
+			ours.resize(3u);
+		return ours;
+	}
+	bool on = false; // (set before the first is made)
+
+private:
+	struct Place
+	{
+		uint64_t at = 0u, size = 0u, object = 0u;
+		VkObjectType type = VK_OBJECT_TYPE_UNKNOWN;
+		int64_t gone = 0;
+		std::string name;
+	};
+	std::mutex m_mutex;
+	std::map<std::pair<uint64_t, uint64_t>, Place> m_there;
+	std::deque<Place> m_gone;
+	std::unordered_map<uint64_t, std::string> m_names;
+};
+Places &s_places = *new Places; // (never freed: the driver may still tell of something as the program ends)
+
+VKAPI_ATTR VkBool32 VKAPI_CALL driverPlaces(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *d, void *)
+{
+	for (auto *p = static_cast<const VkBaseInStructure *>(d->pNext); p; p = p->pNext)
+		if (p->sType == VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT && d->objectCount && d->pObjects)
+		{
+			const auto &b = *reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT *>(p);
+			if (b.bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT)
+				s_places.put(d->pObjects[0].objectHandle, d->pObjects[0].objectType, b.baseAddress, b.size);
+			else
+				s_places.taken(d->pObjects[0].objectHandle, b.baseAddress);
+		}
+	return VK_FALSE;
+}
+
 // ---------------------------------------------------------------------------
 // The instance and the graphics cards
 // ---------------------------------------------------------------------------
@@ -138,7 +240,7 @@ struct Card
 	uint32_t family = ~0u;
 	uint64_t memory = 0u;
 	bool usable = false, rayTracing = false, pushDescriptors = false, portability = false;
-	bool tellsFaults = false, tellsPlace = false; // what went wrong, and in which pass, should it stop answering
+	bool tellsFaults = false, tellsPlace = false, tellsAddresses = false; // what went wrong, in which pass and where, should it stop answering
 	uint32_t scratchAlignment = 256u;
 	std::string missing; // what it lacks of all that is needed
 };
@@ -238,6 +340,13 @@ Card examine(VkPhysicalDevice device)
 	}
 	c.tellsFaults = faults.deviceFault == VK_TRUE;
 	c.tellsPlace = has(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+	if (c.tellsFaults && has(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME))
+	{
+		VkPhysicalDeviceAddressBindingReportFeaturesEXT addresses = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT };
+		VkPhysicalDeviceFeatures2 asked = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &addresses };
+		vkGetPhysicalDeviceFeatures2(device, &asked);
+		c.tellsAddresses = addresses.reportAddressBinding == VK_TRUE;
+	}
 	const bool rays = has(VK_KHR_RAY_QUERY_EXTENSION_NAME) && has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
 	if (rays)
 		v13.pNext = &structures;
@@ -317,7 +426,7 @@ const Instance &instance()
 			if (layers.empty())
 				std::fprintf(stderr, "[Vulkan check] the validation layer is not installed\n");
 		}
-		messages = messages && !layers.empty();
+		const bool checked = messages && !layers.empty();
 		if (messages && std::none_of(extensions.begin(), extensions.end(), [](const char *x) { return std::strcmp(x, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0; }))
 			extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 		VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -336,6 +445,12 @@ const Instance &instance()
 #define X(name) name = reinterpret_cast<PFN_##name>(get(r.instance, #name)); if (!name) { r.problem = "Vulkan lacks " #name; return r; }
 		VK_INSTANCE_CALLS(X)
 #undef X
+		n = 0u;
+		vkEnumeratePhysicalDevices(r.instance, &n, nullptr);
+		std::vector<VkPhysicalDevice> devices(n);
+		vkEnumeratePhysicalDevices(r.instance, &n, devices.data());
+		for (VkPhysicalDevice d : devices)
+			r.cards.push_back(examine(d));
 		if (messages)
 		{
 			VkDebugUtilsMessengerCreateInfoEXT m = { VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
@@ -343,15 +458,15 @@ const Instance &instance()
 			m.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
 			m.pfnUserCallback = validationSays;
 			VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
-			if (const auto make = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(get(r.instance, "vkCreateDebugUtilsMessengerEXT")))
+			const auto make = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(get(r.instance, "vkCreateDebugUtilsMessengerEXT"));
+			if (make && checked)
 				make(r.instance, &m, nullptr, &messenger);
+			const bool tells = std::any_of(r.cards.begin(), r.cards.end(), [](const Card &c) { return c.usable && c.tellsAddresses; });
+			m.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT;
+			m.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
+			m.pfnUserCallback = driverPlaces;
+			s_places.on = make && tells && make(r.instance, &m, nullptr, &messenger) == VK_SUCCESS;
 		}
-		n = 0u;
-		vkEnumeratePhysicalDevices(r.instance, &n, nullptr);
-		std::vector<VkPhysicalDevice> devices(n);
-		vkEnumeratePhysicalDevices(r.instance, &n, devices.data());
-		for (VkPhysicalDevice d : devices)
-			r.cards.push_back(examine(d));
 		if (std::none_of(r.cards.begin(), r.cards.end(), [](const Card &c) { return c.usable; }))
 		{
 			r.problem = "No graphics card here has all of Vulkan that is needed";
@@ -395,6 +510,7 @@ struct Rest // to be destroyed later
 {
 	uint64_t after;
 	std::function<void()> destroy;
+	VkImage image = VK_NULL_HANDLE;
 };
 
 class Gpu
@@ -424,7 +540,7 @@ public:
 
 	bool find(const VkMemoryRequirements &need, VkMemoryPropertyFlags must, VkMemoryPropertyFlags good, bool image, Room &room);
 	void giveBack(const Room &room);
-	void later(std::function<void()> f);
+	void later(std::function<void()> f, VkImage image = VK_NULL_HANDLE);
 	void sweep();
 
 	Context *context();
@@ -619,12 +735,14 @@ bool Gpu::allocate(uint32_t type, VkDeviceSize size, bool map, VkDeviceMemory &o
 		heap.until = start + std::chrono::seconds(1);
 		++refusals;
 		refusedSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		out = VK_NULL_HANDLE;
 		return false;
 	}
 	mapped = nullptr;
 	if (map && !ok(vkMapMemory(device, out, 0u, VK_WHOLE_SIZE, 0u, &mapped), "vkMapMemory"))
 	{
 		vkFreeMemory(device, out, nullptr);
+		out = VK_NULL_HANDLE; // (else it would be freed once more with what asked for it)
 		return false;
 	}
 	heap.used += size;
@@ -725,10 +843,10 @@ void Gpu::giveBack(const Room &room)
 	}
 }
 
-void Gpu::later(std::function<void()> f)
+void Gpu::later(std::function<void()> f, VkImage image)
 {
 	const std::lock_guard<std::recursive_mutex> lock(mutex);
-	waiting.push_back({ nextNumber, std::move(f) });
+	waiting.push_back({ nextNumber, std::move(f), image });
 	if (live.empty())
 		sweep();
 }
@@ -737,12 +855,11 @@ void Gpu::sweep()
 {
 	const std::lock_guard<std::recursive_mutex> lock(mutex);
 	const uint64_t oldest = live.empty() ? ~0ull : *live.begin();
-	while (!waiting.empty() && waiting.front().after <= oldest)
-	{
-		const std::function<void()> f = std::move(waiting.front().destroy);
-		waiting.pop_front();
-		f();
-	}
+	const auto due = std::stable_partition(waiting.begin(), waiting.end(), [&](const Rest &r) { return r.after > oldest; });
+	std::vector<Rest> now(std::make_move_iterator(due), std::make_move_iterator(waiting.end()));
+	waiting.erase(due, waiting.end());
+	for (const Rest &r : now)
+		r.destroy();
 }
 
 Context *Gpu::context()
@@ -859,6 +976,12 @@ void Gpu::submit(Context *c, const id<MTLCommandBuffer> &cb)
 			vkCmdPipelineBarrier(c->before, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, 0u, nullptr, 0u, nullptr,
 				static_cast<uint32_t>(after.size()), after.data());
 		vkEndCommandBuffer(c->before);
+		// GeneralsX @bugfix Jarrod Strachan 27/12/2026 A picture that was dropped before anything had used it is still cleared here, by
+		// work that began after it was dropped: it has to wait for that as well. Its memory was given back while the card was
+		// clearing it, and the card stopped answering.
+		for (Rest &r : waiting)
+			if (r.image && std::any_of(fresh.begin(), fresh.end(), [&](const VkImageMemoryBarrier &b) { return b.image == r.image; }))
+				r.after = (std::max)(r.after, c->number + 1u);
 		fresh.clear();
 		toClear.clear();
 		list[n++] = c->before;
@@ -1101,6 +1224,12 @@ bool Gpu::open(uint32_t which)
 		extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
 		f.pNext = &faults;
 	}
+	VkPhysicalDeviceAddressBindingReportFeaturesEXT addresses = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT, f.pNext, VK_TRUE };
+	if (card.tellsAddresses && s_places.on)
+	{
+		extensions.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+		f.pNext = &addresses;
+	}
 	if (card.tellsPlace)
 		extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 	const float priority = 1.0f;
@@ -1230,6 +1359,7 @@ MTLBuffer::~MTLBuffer()
 		g->later([g, buffer = vk->buffer, room = vk->room]()
 		{
 			vkDestroyBuffer(g->device, buffer, nullptr);
+			s_places.forget(reinterpret_cast<uint64_t>(buffer));
 			g->giveBack(room);
 		});
 }
@@ -1255,6 +1385,7 @@ id<MTLBuffer> MTLDevice::newBufferWithLength_options(NSUInteger length, MTLResou
 		b->vk = nullptr;
 		return nil;
 	}
+	s_places.name(reinterpret_cast<uint64_t>(b->vk->buffer), "buffer of %llu, storage %d", static_cast<unsigned long long>(length), static_cast<int>(b->storageMode));
 	VkMemoryRequirements need = {};
 	vkGetBufferMemoryRequirements(g->device, b->vk->buffer, &need);
 	// (the processor reads some of them back, so memory it reads quickly is better)
@@ -1309,9 +1440,10 @@ MTLTexture::~MTLTexture()
 			g->fresh.erase(std::remove_if(g->fresh.begin(), g->fresh.end(), [&](const VkImageMemoryBarrier &b) { return b.image == image; }), g->fresh.end());
 			g->toClear.erase(std::remove_if(g->toClear.begin(), g->toClear.end(), [&](const auto &c) { return c.first == image; }), g->toClear.end());
 			vkDestroyImage(g->device, image, nullptr);
+			s_places.forget(reinterpret_cast<uint64_t>(image));
 		}
 		g->giveBack(room);
-	});
+	}, vk->ours ? vk->image : VkImage(VK_NULL_HANDLE));
 }
 
 namespace
@@ -1380,6 +1512,8 @@ id<MTLTexture> MTLDevice::newTextureWithDescriptor(const id<MTLTextureDescriptor
 		t->vk = nullptr;
 		return nil;
 	}
+	s_places.name(reinterpret_cast<uint64_t>(t->vk->image), "picture of %ux%ux%u, format %d, levels %u, samples %u, usage %u", info.extent.width, info.extent.height,
+		info.extent.depth, static_cast<int>(info.format), info.mipLevels, static_cast<uint32_t>(info.samples), static_cast<uint32_t>(d->usage));
 	VkMemoryRequirements need = {};
 	vkGetImageMemoryRequirements(g->device, t->vk->image, &need);
 	if (!g->find(need, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0u, true, t->vk->room) ||
@@ -3013,6 +3147,13 @@ std::vector<std::pair<std::string, std::string>> famCardLostFacts()
 				}
 				if (!all.empty())
 					facts.emplace_back("wrong address", all);
+				if (s_places.on && counts.addressInfoCount)
+				{
+					const std::vector<std::string> there = s_places.at(places[0].reportedAddress, s_lostAt);
+					constexpr const char *kNames[3] = { "what is there", "and there", "there as well" };
+					for (size_t i = 0u; i < there.size(); ++i)
+						facts.emplace_back(kNames[i], there[i]);
+				}
 				if (counts.vendorInfoCount)
 				{
 					std::snprintf(text, sizeof(text), "%.60s (%llu, %llu)", more[0].description, static_cast<unsigned long long>(more[0].vendorFaultCode),
