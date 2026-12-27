@@ -24,6 +24,7 @@
 #include "W3DDevice/GameClient/W3DPostProcessShaders.h"
 #include "Common/GlobalData.h"
 #include "Common/GraphicsAbility.h"
+#include "Common/OptionPreferences.h"
 #include "GameClient/Display.h"
 #include "GameClient/View.h"
 #include "GameClient/Snow.h"
@@ -623,8 +624,23 @@ void W3DPostProcess_noteAbility()
 	ability.rayTracing = Graphics::isNativeRayTracingAvailable(device) && s_pretend != "norays";
 	ability.hdr = Graphics::isNativeHdrAvailable(device);
 
+	// (told apart by its memory alone: names of cards are too many)
+	const uint64_t memory = Graphics::graphicsMemory();
+	ability.modest = ability.full && memory != 0u && memory < 6000000000ull;
 	static Bool s_told = FALSE;
 	static bool s_full = true;
+	if (!s_told && ability.modest)
+	{
+		const GraphicsAbility::Start start = GraphicsAbility::start();
+		const OptionPreferences chosen;
+		GlobalData *g = TheWritableGlobalData;
+		g->m_upscaling = chosen.getUpscaling(start.upscaling);
+		g->m_sunShadows = chosen.getSunShadows(start.sunShadows);
+		g->m_ambientOcclusion = chosen.getAmbientOcclusion(start.ambientOcclusion);
+		g->m_surfaceReflections = chosen.getSurfaceReflections(start.surfaceReflections);
+		g->m_volumetricSmoke = chosen.getVolumetricSmoke(start.volumetricSmoke);
+		g->m_lightShafts = chosen.getLightShafts(start.lightShafts);
+	}
 	if (s_told && s_full == ability.full)
 		return;
 	s_told = TRUE;
@@ -634,7 +650,7 @@ void W3DPostProcess_noteAbility()
 	ability.why = ability.full ? "" : Graphics::whyNotFullGraphics(&ability.chosen);
 	if (ability.why.empty() && s_pretend == "basic")
 		ability.why = ability.card + " has Vulkan 1.2.";
-	fprintf(stderr, "INFO: %s with %s: %s graphics%s%s%s%s\n", ability.card.c_str(), ability.driver.c_str(), ability.full ? "full" : "reduced",
+	fprintf(stderr, "INFO: %s (%.1f GB%s) with %s: %s graphics%s%s%s%s\n", ability.card.c_str(), double(memory) / 1e9, ability.modest ? ", lighter settings to start with" : "", ability.driver.c_str(), ability.full ? "full" : "reduced",
 		ability.full && !ability.rayTracing ? ", no ray tracing" : "", ability.chosen ? ", the driver was chosen" : "",
 		ability.why.empty() ? "" : ". ", ability.why.c_str());
 	fflush(stderr);

@@ -495,7 +495,34 @@ Pictures &pictures()
 	return s_pictures;
 }
 
-std::map<Int, TextureClass *> s_textures; // held on to: the manager lets go of all between maps
+struct Held
+{
+	TextureClass *texture = nullptr; // (none: it could not be had)
+	uint64_t bytes = 0;              // what it was to take of the graphics card's memory
+};
+std::map<Int, Held> s_textures; // held on to: the manager lets go of all between maps
+
+// GeneralsX @performance Jarrod Strachan 27/12/2026 They are no larger than the camera can show, so a match takes about a
+// gigabyte. A card that has not even that to spare gets their smaller levels, rather than being filled to the brim.
+UnsignedInt mostFor(const std::set<Int> &wanted, uint64_t &bytes)
+{
+	const uint64_t share = GeneralsX::Graphics::surfaceMemoryShare();
+	UnsignedInt most = 4096u;
+	for (;; most /= 2u)
+	{
+		bytes = 0;
+		for (const Int picture : wanted)
+			bytes += FamModel::bytesOf(picture, most);
+		if (bytes <= share || most <= 256u)
+			return most;
+	}
+}
+// (before the first match there are only the few of the main menu)
+UnsignedInt &mostNow()
+{
+	static UnsignedInt s_most = 4096u;
+	return s_most;
+}
 
 // Puts a picture where the asset manager looks for it by name. One a frame at most, unless a
 // loading screen is up: it is several megabytes for the graphics card.
@@ -503,15 +530,19 @@ FamModels::Attached provideTexture(Int picture, Bool loading = FALSE)
 {
 	const StringClass name(textureName(picture).c_str(), true);
 	auto &known = W3DDisplay::m_assetManager->Texture_Hash();
-	if (known.Get(name) != nullptr)
-		return FamModels::ATTACHED;
 	const auto held = s_textures.find(picture);
-	if (held != s_textures.end())
+	const uint64_t bytes = FamModel::bytesOf(picture, mostNow());
+	TextureClass *old = nullptr; // is there, but in the size of another match
+	if (held != s_textures.end() && held->second.texture != nullptr && held->second.bytes != bytes)
+		old = held->second.texture;
+	else if (known.Get(name) != nullptr)
+		return FamModels::ATTACHED;
+	else if (held != s_textures.end())
 	{
-		if (held->second == nullptr)
+		if (held->second.texture == nullptr)
 			return FamModels::NONE;
-		held->second->Add_Ref();
-		known.Insert(name, held->second);
+		held->second.texture->Add_Ref();
+		known.Insert(name, held->second.texture);
 		return FamModels::ATTACHED;
 	}
 	static UnsignedInt s_frame = ~0u;
@@ -522,23 +553,39 @@ FamModels::Attached provideTexture(Int picture, Bool loading = FALSE)
 		return FamModels::LATER;
 	s_frame = WW3D::Get_Frame_Count();
 	const auto start = std::chrono::steady_clock::now();
-	s_textures[picture] = nullptr;
-	IDirect3DTexture8 *d3d = DX8Wrapper::_Create_DX8_Texture(64, 64, WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_ALL);
+	s_textures[picture] = { old, bytes };
+	IDirect3DTexture8 *d3d = old != nullptr ? old->Peek_D3D_Texture() : DX8Wrapper::_Create_DX8_Texture(64, 64, WW3D_FORMAT_A8R8G8B8, MIP_LEVELS_ALL);
 	if (d3d == nullptr)
 		return FamModels::NONE;
-	const Bool taken = GeneralsX::Graphics::setTextureSurface(d3d, made->size, made->color, made->materialSize, made->material);
-	if (taken)
+	FamModel::shrink(*made, mostNow());
+	const auto handOver = [&]() -> Bool { return GeneralsX::Graphics::setTextureSurface(d3d, made->size, made->color, made->materialSize, made->material); };
+	Bool taken = handOver();
+	// The card has less room than it said (other programs have some of it): rather a coarse one than none.
+	while (!taken && old == nullptr && made->size > 256u)
 	{
-		TextureClass *texture = NEW_REF(TextureClass, (d3d));
-		texture->Set_Texture_Name(name);
-		s_textures[picture] = texture;
-		texture->Add_Ref();
-		known.Insert(name, texture);
+		FamModel::shrink(*made, made->size / 2u);
+		taken = handOver();
 	}
-	d3d->Release();
+	if (old == nullptr)
+	{
+		if (taken)
+		{
+			TextureClass *texture = NEW_REF(TextureClass, (d3d));
+			texture->Set_Texture_Name(name);
+			s_textures[picture].texture = texture;
+			texture->Add_Ref();
+			known.Insert(name, texture);
+		}
+		d3d->Release();
+	}
+	else if (known.Get(name) == nullptr)
+	{
+		old->Add_Ref();
+		known.Insert(name, old);
+	}
 	logLine("%s: %u pixels, %s, %.1f ms to hand over\n", textureName(picture).c_str(), made->size, taken ? "taken" : "NOT TAKEN",
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-	return taken ? FamModels::ATTACHED : FamModels::NONE;
+	return taken || old != nullptr ? FamModels::ATTACHED : FamModels::NONE;
 }
 
 // The pictures it has in common with others.
@@ -1406,15 +1453,21 @@ UnsignedInt prepareMatch()
 		}
 	pictures().startMatch(needed, soon);
 
-	// Those of the last match that this one has no use for make room.
+	// Those of the last match that this one has no use for make room; those that found none are tried again.
 	for (auto it = s_textures.begin(); it != s_textures.end();)
-		if (it->second != nullptr && needed.count(it->first) == 0)
+		if (it->second.texture == nullptr || needed.count(it->first) == 0)
 		{
-			it->second->Release_Ref();
+			REF_PTR_RELEASE(it->second.texture);
 			it = s_textures.erase(it);
 		}
 		else
 			++it;
+	std::set<Int> all = needed;
+	all.insert(soon.begin(), soon.end());
+	uint64_t bytes = 0;
+	mostNow() = mostFor(all, bytes);
+	logLine("up to %u pixels: %.2f GB, of %.2f GB there may be; the graphics card has %.2f GB\n", mostNow(),
+		double(bytes) / 1e9, double(GeneralsX::Graphics::surfaceMemoryShare()) / 1e9, double(GeneralsX::Graphics::graphicsMemory()) / 1e9);
 	pictures().hurry();
 	for (const Int picture : needed)
 		if (provideTexture(picture, TRUE) == LATER)

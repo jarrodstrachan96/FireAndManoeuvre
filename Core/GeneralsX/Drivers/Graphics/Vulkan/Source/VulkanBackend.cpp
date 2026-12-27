@@ -2917,6 +2917,7 @@ bool VulkanBackend::initializeAdapter()
 	info.maxAnisotropy = (m_impl->physFeatures.samplerAnisotropy == VK_TRUE)
 		? static_cast<uint32_t>(m_impl->physProps.limits.maxSamplerAnisotropy)
 		: 1u;
+	info.graphicsMemory = candidates[chosenIndex].dedicatedVideoMemory;
 	info.availableTextureMem = static_cast<uint32_t>(
 		(std::min)(candidates[chosenIndex].dedicatedVideoMemory, uint64_t{ 2147483647ull }));
 	info.supportsBCCompression = (m_impl->physFeatures.textureCompressionBC == VK_TRUE) && bcSampled;

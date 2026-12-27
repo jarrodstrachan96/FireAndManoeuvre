@@ -1960,6 +1960,8 @@ bool D3D11Backend::initializeAdapter()
 	info.whqlLevel = 1u;
 	info.maxTextureSize = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 	info.maxAnisotropy = D3D11_MAX_MAXANISOTROPY;
+	// (one that is part of the processor has next to none of its own, and uses the computer's)
+	info.graphicsMemory = (std::max<uint64_t>)(chosenDesc.DedicatedVideoMemory, chosenDesc.DedicatedVideoMemory < (uint64_t{ 1u } << 30) ? chosenDesc.SharedSystemMemory : 0u);
 	info.availableTextureMem = chosenDesc.DedicatedVideoMemory > 0u
 		? static_cast<uint32_t>((std::min<uint64_t>)(chosenDesc.DedicatedVideoMemory, 2147483647ull))
 		: (256u * 1024u * 1024u);

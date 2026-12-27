@@ -108,6 +108,7 @@ struct Job
 	// levels (result and maps themselves are emptied into them).
 	float strength = 1.0f;
 	std::vector<std::vector<uint8_t>> resultMips, mapsMips;
+	bool blocks = false;           // those are BC7 blocks (else RGBA)
 	bool cacheOnly = false;        // preparing the cache ahead of use: nothing kept once written
 	// Diagnostics, filled in by the worker: read from the cache, or made (and how).
 	bool fromCache = false;

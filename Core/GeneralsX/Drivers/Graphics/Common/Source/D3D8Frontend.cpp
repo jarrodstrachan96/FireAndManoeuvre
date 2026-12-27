@@ -447,6 +447,12 @@ public:
 	bool famGroundHeights() const { return m_famGroundHeights; }
 	bool famTerrain() const { return m_famTerrain; }
 	void famKeepSize() { m_upNever = true; }
+	// What all the enlarged textures take of the graphics card's memory.
+	static uint64_t &famEnlargedBytes()
+	{
+		static uint64_t bytes = 0u;
+		return bytes;
+	}
 	void markCleanGpuOnly() { std::fill(m_dirtyLevels.begin(), m_dirtyLevels.end(), 0u); }
 	// Fire & Manoeuvre AI texture upscaling: called when the texture is drawn as part of the
 	// world (mip-mapped, filtered linearly).
@@ -499,6 +505,7 @@ private:
 	bool m_famTerrain = false;
 	bool m_famGroundHeights = false;
 	bool m_famOwnMaterial = false;
+	uint64_t m_famEnlarged = 0u; // its part of famEnlargedBytes
 	D3D8Device *m_device;
 	std::vector<TextureLevel> m_levels;
 	std::vector<uint8_t> m_dirtyLevels;
@@ -4360,6 +4367,7 @@ D3D8Texture::D3D8Texture(D3D8Device *device, UINT width, UINT height, UINT level
 D3D8Texture::~D3D8Texture()
 {
 	famAll().erase(this);
+	famEnlargedBytes() -= m_famEnlarged;
 	if (m_upJob)
 	{
 		m_upJob->cancelled.store(true);
@@ -4613,6 +4621,7 @@ void D3D8Texture::famRevertUpscale()
 		}
 		m_upscaled = false;
 		m_upStrength = -1.0f;
+		famEnlargedBytes() -= std::exchange(m_famEnlarged, 0u);
 	}
 }
 
@@ -4649,6 +4658,12 @@ void D3D8Texture::famNoteWorldUse()
 			m_levels.size() < 2 ? "no mip levels, " : "",
 			base.width < 32 || base.height < 32 || base.width > 2048 || base.height > 2048 ? "size, " : "");
 		famLogOnce(why);
+		return;
+	}
+	if (!m_upscaled && famEnlargedBytes() >= sharperTextureShare())
+	{
+		m_upNever = true;
+		famLogOnce("left as it is: the enlarged ones have their share of the graphics card's memory");
 		return;
 	}
 	// A few each frame (the first view of a base brings dozens at once); the rest ask again.
@@ -4707,10 +4722,7 @@ void D3D8Texture::famReport()
 	struct Row { const D3D8Texture *t; size_t area; };
 	std::vector<Row> rows;
 	unsigned world = 0, unfiltered = 0, up = 0, queued = 0, never = 0, waiting = 0;
-	double upscaledMB = 0.0; // of every texture there is, drawn or not (4 bytes a pixel, a third more for the smaller levels)
-	for (const D3D8Texture *t : famAll())
-		if (t->m_upscaled && !t->m_levels.empty())
-			upscaledMB += static_cast<double>(t->m_levels[0].width) * t->m_levels[0].height * 4.0 * 4.0 * (4.0 / 3.0) * (t->m_mapHandle != RHI::kInvalidTexture ? 2.0 : 1.0) / 1048576.0;
+	const double upscaledMB = static_cast<double>(famEnlargedBytes()) / 1048576.0; // of every texture there is, drawn or not
 	for (const D3D8Texture *t : famAll())
 	{
 		if (t->m_famDrawnIn != period || t->m_levels.empty())
@@ -4790,7 +4802,7 @@ void D3D8Texture::famApplyUpscale()
 	}
 	const uint32_t W2 = job->width * 2, H2 = job->height * 2;
 	RHI::IGfxBackend *backend = m_device->backend();
-	const RHI::TextureHandle handle = famCreateMipmapped(backend, job->resultMips, W2, H2);
+	const RHI::TextureHandle handle = famCreateMipmapped(backend, job->resultMips, W2, H2, job->blocks);
 	if (handle == RHI::kInvalidTexture)
 	{
 		m_upNever = true;
@@ -4805,9 +4817,12 @@ void D3D8Texture::famApplyUpscale()
 		backend->destroyTexture(m_mapHandle);
 	}
 	m_gpuHandle = handle;
-	m_mapHandle = !job->mapsMips.empty() ? famCreateMipmapped(backend, job->mapsMips, W2, H2) : RHI::kInvalidTexture;
+	m_mapHandle = !job->mapsMips.empty() ? famCreateMipmapped(backend, job->mapsMips, W2, H2, job->blocks) : RHI::kInvalidTexture;
 	m_upscaled = true;
 	m_upStrength = job->strength;
+	// (a byte a pixel in blocks, else four; a third more for the smaller levels)
+	const uint64_t bytes = uint64_t{ W2 } * H2 * (job->blocks ? 4u : 16u) / 3u * (m_mapHandle != RHI::kInvalidTexture ? 2u : 1u);
+	famEnlargedBytes() += bytes - std::exchange(m_famEnlarged, bytes);
 }
 
 // An RGBA8 texture (or BC7 blocks) with the mip levels the worker made.
@@ -4839,11 +4854,11 @@ RHI::TextureHandle D3D8Texture::famCreateMipmapped(RHI::IGfxBackend *backend, co
 bool D3D8Texture::famSetSurface(uint32_t size, const std::vector<std::vector<uint8_t>> &blocks, uint32_t materialSize, const std::vector<std::vector<uint8_t>> &material)
 {
 	m_upNever = true;
-	if (m_upscaled || m_upJob || m_mapHandle != RHI::kInvalidTexture || blocks.empty())
+	if (m_upscaled || m_upJob || (m_mapHandle != RHI::kInvalidTexture && !m_famOwnMaterial) || blocks.empty())
 		return false;
 	RHI::IGfxBackend *backend = m_device->backend();
 	const RHI::TextureHandle picture = famCreateMipmapped(backend, blocks, size, size, true);
-	const RHI::TextureHandle maps = picture != RHI::kInvalidTexture && !material.empty() ? famCreateMipmapped(backend, material, materialSize, materialSize) : RHI::kInvalidTexture;
+	const RHI::TextureHandle maps = picture != RHI::kInvalidTexture && !material.empty() ? famCreateMipmapped(backend, material, materialSize, materialSize, true) : RHI::kInvalidTexture;
 	if (picture == RHI::kInvalidTexture || (maps == RHI::kInvalidTexture && !material.empty()))
 	{
 		if (picture != RHI::kInvalidTexture)
@@ -4852,6 +4867,8 @@ bool D3D8Texture::famSetSurface(uint32_t size, const std::vector<std::vector<uin
 	}
 	if (m_gpuHandle != RHI::kInvalidTexture)
 		backend->destroyTexture(m_gpuHandle);
+	if (m_mapHandle != RHI::kInvalidTexture)
+		backend->destroyTexture(m_mapHandle);
 	m_gpuHandle = picture;
 	m_mapHandle = maps;
 	m_famOwnMaterial = maps != RHI::kInvalidTexture;
@@ -5092,6 +5109,7 @@ bool D3D8Direct3D::initialize()
 		return false;
 	}
 	m_adapterInfo = m_backend->queryAdapterInfo();
+	GeneralsX::Graphics::noteGraphicsMemory(m_adapterInfo.graphicsMemory);
 	if (m_adapterInfo.displayModes.empty())
 	{
 		m_adapterInfo.displayModes = {

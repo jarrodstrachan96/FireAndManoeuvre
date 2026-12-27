@@ -78,7 +78,7 @@ struct Unpacked
 	int size = 0;
 	std::vector<uint8_t> color;	// BGRA
 	int materialSize = 0;
-	const uint8_t *material = nullptr;
+	std::vector<uint8_t> material; // RGBA
 };
 
 // The one kind of block that compress() in FamModel.cpp writes.
@@ -112,6 +112,35 @@ void unpackBlock(const uint8_t in[16], uint8_t out[16][4])
 	}
 }
 
+// A level of e x e points, whether in blocks or not. False: it is neither.
+bool unpackLevel(const std::vector<uint8_t> &data, int e, bool bgra, std::vector<uint8_t> &out)
+{
+	const size_t n = static_cast<size_t>((e + 3) / 4), side = static_cast<size_t>(e), red = bgra ? 2u : 0u;
+	if (data.size() == side * side * 4u)
+	{
+		out = data;
+		return true;
+	}
+	if (data.size() != n * n * 16u)
+		return false;
+	out.resize(side * side * 4u);
+	for (size_t y = 0; y < n; ++y)
+		for (size_t x = 0; x < n; ++x)
+		{
+			uint8_t px[16][4];
+			unpackBlock(&data[(y * n + x) * 16u], px);
+			for (size_t i = 0; i < 16u; ++i)
+			{
+				const size_t px0 = x * 4u + i % 4u, py0 = y * 4u + i / 4u;
+				if (px0 >= side || py0 >= side)
+					continue;
+				uint8_t *o = &out[(py0 * side + px0) * 4u];
+				o[red] = px[i][0]; o[1] = px[i][1]; o[2u - red] = px[i][2]; o[3] = px[i][3];
+			}
+		}
+	return true;
+}
+
 bool unpack(const Picture &from, uint32_t most, Unpacked &out)
 {
 	size_t level = 0;
@@ -119,30 +148,9 @@ bool unpack(const Picture &from, uint32_t most, Unpacked &out)
 		++level;
 	if (from.color.empty())
 		return false;
-	const int e = static_cast<int>(std::max(from.size >> level, 1u)), n = (e + 3) / 4;
-	const std::vector<uint8_t> &data = from.color[level];
+	const int e = static_cast<int>(std::max(from.size >> level, 1u));
 	out.size = e;
-	if (data.size() == static_cast<size_t>(e) * static_cast<size_t>(e) * 4u)
-		out.color = data;
-	else if (data.size() == static_cast<size_t>(n) * static_cast<size_t>(n) * 16u)
-	{
-		out.color.resize(static_cast<size_t>(e) * static_cast<size_t>(e) * 4u);
-		for (int y = 0; y < n; ++y)
-			for (int x = 0; x < n; ++x)
-			{
-				uint8_t px[16][4];
-				unpackBlock(&data[(static_cast<size_t>(y) * static_cast<size_t>(n) + static_cast<size_t>(x)) * 16u], px);
-				for (int i = 0; i < 16; ++i)
-				{
-					const int px0 = x * 4 + i % 4, py0 = y * 4 + i / 4;
-					if (px0 >= e || py0 >= e)
-						continue;
-					uint8_t *o = &out.color[(static_cast<size_t>(py0) * static_cast<size_t>(e) + static_cast<size_t>(px0)) * 4u];
-					o[0] = px[i][2]; o[1] = px[i][1]; o[2] = px[i][0]; o[3] = px[i][3];
-				}
-			}
-	}
-	else
+	if (!unpackLevel(from.color[level], e, true, out.color))
 		return false;
 	size_t m = 0;
 	while (m + 1u < from.material.size() && (from.materialSize >> m) > static_cast<uint32_t>(e))
@@ -150,8 +158,8 @@ bool unpack(const Picture &from, uint32_t most, Unpacked &out)
 	if (m < from.material.size())
 	{
 		out.materialSize = static_cast<int>(std::max(from.materialSize >> m, 1u));
-		if (from.material[m].size() == static_cast<size_t>(out.materialSize) * static_cast<size_t>(out.materialSize) * 4u)
-			out.material = from.material[m].data();
+		if (!unpackLevel(from.material[m], out.materialSize, false, out.material))
+			out.material.clear();
 	}
 	return true;
 }
@@ -512,9 +520,9 @@ bool makePortrait(const Sitting &sitting, const Picture &skin, const Picture &tr
 				sample(sheet.color.data(), sheet.size, u, v, t);
 				const auto linear = [](float value) { const float x = value / 255.0f; return x * x * (0.7f * x + 0.3f); }; // near enough to sRGB
 				V3 base = times({ linear(t[2]), linear(t[1]), linear(t[0]) }, blend(f.c[0].color, f.c[1].color, f.c[2].color));
-				if (sheet.material != nullptr)
+				if (!sheet.material.empty())
 				{
-					sample(sheet.material, sheet.materialSize, u, v, m);
+					sample(sheet.material.data(), sheet.materialSize, u, v, m);
 					const V3 e1 = f.c[1].at - f.c[0].at, e2 = f.c[2].at - f.c[0].at;
 					const float u1 = f.c[1].u - f.c[0].u, u2 = f.c[2].u - f.c[0].u, v1 = f.c[1].v - f.c[0].v, v2 = f.c[2].v - f.c[0].v, det = u1 * v2 - u2 * v1;
 					if (std::fabs(det) > 1e-12f)

@@ -788,6 +788,7 @@ struct MTLDevice final : NSObject
 	bool supportsFamily(MTLGPUFamily) const { return true; }
 	bool supportsTextureSampleCount(NSUInteger n) const;
 	bool supportsCounterSampling(MTLCounterSamplingPoint) const;
+	uint64_t currentAllocatedSize() const;
 	id<MTLCommandQueue> newCommandQueue();
 	id<MTLBuffer> newBufferWithLength_options(NSUInteger length, MTLResourceOptions options);
 	id<MTLBuffer> newBufferWithBytes_length_options(const void *bytes, NSUInteger length, MTLResourceOptions options);
@@ -807,6 +808,8 @@ id<NSArray<id<MTLDevice>>> MTLCopyAllDevices();
 id<MTLDevice> MTLCreateSystemDefaultDevice();
 // Not of Metal: a sentence for the player on why there is no such device; empty if there is one.
 std::string famWhyNoDevice();
+// How often the card had no more memory for us since the last call, and how long it took to say so.
+uint64_t famTakeRefusals(double &milliseconds);
 
 // ---------------------------------------------------------------------------
 // The window

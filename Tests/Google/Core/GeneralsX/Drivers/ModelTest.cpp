@@ -416,15 +416,15 @@ TEST(FamModel, PicturesAreCompleteAndKeptOnDisk)
 			ASSERT_EQ(p.size, picture == FamModel::kTracks ? FamModel::kTrackPixels : picture == FamModel::kRock ? FamModel::kRockPixels : FamModel::kLatticePixels);
 		ASSERT_EQ(size_t(1) << (p.color.size() - 1u), p.size);          // down to one pixel
 		ASSERT_EQ(size_t(1) << (p.material.size() - 1u), p.materialSize);
-		for (size_t l = 0; l < p.color.size(); ++l)
-		{
-			const size_t blocks = (std::max<size_t>(p.size >> l, 1u) + 3u) / 4u;
-			ASSERT_EQ(p.color[l].size(), blocks * blocks * 16u);
-			for (size_t b = 0; b < p.color[l].size(); b += 16u)
-				ASSERT_EQ(p.color[l][b] & 127u, 64u); // every block of the one kind it writes
-		}
-		for (size_t l = 0; l < p.material.size(); ++l)
-			ASSERT_EQ(p.material[l].size(), size_t(p.materialSize >> l) * (p.materialSize >> l) * 4u);
+		for (const auto &[levels, size] : { std::pair(&p.color, p.size), std::pair(&p.material, p.materialSize) })
+			for (size_t l = 0; l < levels->size(); ++l)
+			{
+				const std::vector<uint8_t> &level = (*levels)[l];
+				const size_t blocks = (std::max<size_t>(size >> l, 1u) + 3u) / 4u;
+				ASSERT_EQ(level.size(), blocks * blocks * 16u);
+				for (size_t b = 0; b < level.size(); b += 16u)
+					ASSERT_EQ(level[b] & 127u, 64u); // every block of the one kind it writes
+			}
 		// The same every time, so every player sees the same.
 		FamModel::makePicture(picture, q);
 		EXPECT_TRUE(p.color == q.color && p.material == q.material);
@@ -438,12 +438,37 @@ TEST(FamModel, PicturesAreCompleteAndKeptOnDisk)
 		FamModel::Picture r;
 		ASSERT_TRUE(FamModel::loadPicture(at.c_str(), picture, r));
 		EXPECT_TRUE(r.size == p.size && r.materialSize == p.materialSize && r.color == p.color && r.material == p.material);
+		// A card with less memory gets the smaller levels of the very same picture, of the size foretold.
+		for (const uint32_t most : { 4096u, 512u, 256u })
+		{
+			q = p;
+			FamModel::shrink(q, most);
+			EXPECT_EQ(q.size, std::min(p.size, most));
+			EXPECT_EQ(q.materialSize, std::min(p.materialSize, most));
+			EXPECT_TRUE(std::equal(q.color.rbegin(), q.color.rend(), p.color.rbegin()) && std::equal(q.material.rbegin(), q.material.rend(), p.material.rbegin()));
+			double bytes = 0.0;
+			for (const auto *levels : { &q.color, &q.material })
+				for (const std::vector<uint8_t> &level : *levels)
+					bytes += static_cast<double>(level.size());
+			EXPECT_NEAR(static_cast<double>(FamModel::bytesOf(picture, most)) / bytes, 1.0, 0.01);
+		}
 		// One cut short is made anew, not shown.
 		for (const auto &e : std::filesystem::directory_iterator(folder))
 			std::filesystem::resize_file(e.path(), std::filesystem::file_size(e.path()) / 2u);
 		EXPECT_FALSE(FamModel::loadPicture(at.c_str(), picture, r));
 	}
 	std::filesystem::remove_all(folder);
+}
+
+// The skins of everything a match can bring, all sides at once, stay a small part of a graphics card's memory: a new design
+// that asks for more than can be seen does not get it.
+TEST(FamModel, SkinsAreNoLargerThanCanBeSeen)
+{
+	double all = 0.0;
+	for (int picture = 0; picture < FamModel::pictures(); ++picture)
+		if (FamModel::isMadeAhead(picture))
+			all += static_cast<double>(FamModel::bytesOf(picture, 8192u));
+	EXPECT_LT(all, 1.25e9);
 }
 
 // A fence is seen through from near and from afar: its smaller pictures neither close nor vanish.

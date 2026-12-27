@@ -1405,6 +1405,15 @@ struct MetalBackend::Impl
 		fprintf(perfLog, "\n[%5.0f s] %.1f fps | frame %.1f ms (worst %.1f) | CPU waited for GPU %.1f ms | CPU post-FX %.2f ms (ray-tracing scene %.2f ms)\n",
 			std::chrono::duration<double>(now - perfStart).count(), 1000.0 / avgFrame, avgFrame, perfFrameMsMax,
 			perfCpuSum.waitMs / n, perfCpuSum.cpuPostFXMs / n, perfCpuSum.cpuAccelMs / n);
+		// GeneralsX @feature Jarrod Strachan 27/12/2026 A full card is slow in a hundred places at once: say so here.
+		fprintf(perfLog, "  graphics memory: %.2f of %.2f GB in use", static_cast<double>([device currentAllocatedSize]) / 1e9, static_cast<double>(cachedAdapterInfo.graphicsMemory) / 1e9);
+#ifndef __OBJC__
+		double refusedMs = 0.0;
+		const uint64_t refused = famTakeRefusals(refusedMs);
+		if (refused > 0u)
+			fprintf(perfLog, "; it is FULL: refused %.1f times per frame, which took %.1f ms", static_cast<double>(refused) / n, refusedMs / n);
+#endif
+		fprintf(perfLog, " (%s)\n", cachedAdapterInfo.description.c_str());
 		if (gpu.gpuFrames > 0u)
 		{
 			const double g = static_cast<double>(gpu.gpuFrames);
@@ -5692,6 +5701,7 @@ bool MetalBackend::initializeAdapter()
 		}
 		info.maxAnisotropy = 16u;
 		const uint64_t workingSet = static_cast<uint64_t>(m_impl->device.recommendedMaxWorkingSetSize);
+		info.graphicsMemory = workingSet;
 		info.availableTextureMem = workingSet > 0ull
 			? static_cast<uint32_t>((std::min)(workingSet, uint64_t{ 2147483647ull }))
 			: (256u * 1024u * 1024u);

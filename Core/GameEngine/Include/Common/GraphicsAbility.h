@@ -34,6 +34,7 @@ struct Ability
 	bool full = true;       // all of the new light and effects
 	bool rayTracing = true;
 	bool hdr = true;
+	bool modest = false;    // a card with little memory: an old one, or one meant for office work
 	bool chosen = false;    // not full because the player picked another graphics driver
 	std::string card;       // "NVIDIA GeForce RTX 3060 Laptop GPU"
 	std::string driver;     // "Direct3D 11"
@@ -49,6 +50,11 @@ inline Ability &now()
 inline bool full() { return now().full; }
 inline bool rayTracing() { return now().full && now().rayTracing; }
 inline bool hdr() { return now().full && now().hdr; }
+
+// GeneralsX @performance Jarrod Strachan 27/12/2026 What a modest card starts with, until the player sets it otherwise: the
+// picture drawn smaller and enlarged, and the dearest effects lower or off.
+struct Start { int upscaling, sunShadows, ambientOcclusion; bool surfaceReflections, volumetricSmoke, lightShafts; };
+inline Start start() { return now().modest ? Start{ 2, 1, 1, false, false, false } : Start{ 0, 2, 2, true, true, true }; }
 
 // Some of it is off, and not by the player's own choice.
 inline bool isMissing() { return !now().full && !now().chosen; }

@@ -1032,10 +1032,20 @@ struct Layout
 	std::vector<Soot> soot;
 	std::vector<Weak> weak;     // (in the design's units)
 	bool flies = false, structure = false, soldier = false;
-	uint32_t pixels = 2048u;
+	uint32_t pixels = 2048u; // as it is painted
+	uint32_t kept = 2048u;   // as it is shown: painted twice as large where there is more than enough of it
 	float metre = 0.27f, bright = 1.0f;
 };
-const int kMargin = 3;
+const int kMargin = 4;
+
+// GeneralsX @performance Jarrod Strachan 27/12/2026 How many points of its skin a unit of length needs. From where a match
+// is played a unit of length takes 3 points of a screen of 1080 lines and 6 of a 4K one, from as near as the camera goes 9
+// and 19. The skins used to be as large as their designs said, with 14 for a building, 30 for a tank and 45 for a soldier:
+// seven gigabytes, most of it never seen by anybody. (A skin's size only doubles, so each has up to twice as many.)
+float enough(const Design &design)
+{
+	return design.soldier ? 11.0f : design.structure ? 5.0f : 7.0f;
+}
 
 std::unique_ptr<Layout> lay(const Design &design)
 {
@@ -1044,7 +1054,6 @@ std::unique_ptr<Layout> lay(const Design &design)
 		l.flies = design.flies;
 		l.structure = design.structure;
 		l.soldier = design.soldier;
-		l.pixels = design.pixels;
 		l.bright = design.bright;
 		std::vector<Part> parts;
 		Builder b{ parts };
@@ -1085,39 +1094,54 @@ std::unique_ptr<Layout> lay(const Design &design)
 		}
 		std::vector<int> order(charts);
 		std::iota(order.begin(), order.end(), 0);
-		const int side = static_cast<int>(l.pixels);
-		for (float density = 900.0f; density > 1.0f; density *= 0.96f) // (coarse before not at all)
+		float area = 0.0f;
+		for (size_t i = 0; i < charts; ++i)
+			area += l.metres[i].x * l.metres[i].y * fine[i] * fine[i];
+		const auto place = [&](const int side) { // how many points a metre gets
+			for (float density = 900.0f; density > 1.0f; density *= 0.96f) // (coarse before not at all)
+			{
+				if (density * density * area > static_cast<float>(side) * static_cast<float>(side))
+					continue; // more than there is room for, however it is laid out
+				l.places.assign(charts, Place());
+				for (size_t i = 0; i < charts; ++i)
+				{
+					l.places[i].w = std::clamp(static_cast<int>(l.metres[i].x * density * fine[i]) + 1, 2, side - 2 * kMargin);
+					l.places[i].h = std::clamp(static_cast<int>(l.metres[i].y * density * fine[i]) + 1, 2, side - 2 * kMargin);
+				}
+				std::stable_sort(order.begin(), order.end(), [&](int p, int q) { return l.places[static_cast<size_t>(p)].h > l.places[static_cast<size_t>(q)].h; });
+				int x = 0, y = 0, row = 0;
+				bool fits = true;
+				for (int i : order)
+				{
+					Place &p = l.places[static_cast<size_t>(i)];
+					if (x + p.w + 2 * kMargin > side)
+					{
+						x = 0;
+						y += row;
+						row = 0;
+					}
+					if (row == 0)
+						row = p.h + 2 * kMargin;
+					if (y + row > side)
+					{
+						fits = false;
+						break;
+					}
+					p.x = x + kMargin;
+					p.y = y + kMargin;
+					x += p.w + 2 * kMargin;
+				}
+				if (fits)
+					return density;
+			}
+			return 0.0f;
+		};
+		// The smallest that has twice what is needed, as far as the design goes. Half of that is shown.
+		for (l.pixels = std::min(256u, design.pixels);; l.pixels *= 2u)
 		{
-			l.places.assign(charts, Place());
-			for (size_t i = 0; i < charts; ++i)
-			{
-				l.places[i].w = std::clamp(static_cast<int>(l.metres[i].x * density * fine[i]) + 1, 2, side - 2 * kMargin);
-				l.places[i].h = std::clamp(static_cast<int>(l.metres[i].y * density * fine[i]) + 1, 2, side - 2 * kMargin);
-			}
-			std::stable_sort(order.begin(), order.end(), [&](int p, int q) { return l.places[static_cast<size_t>(p)].h > l.places[static_cast<size_t>(q)].h; });
-			int x = 0, y = 0, row = 0;
-			bool fits = true;
-			for (int i : order)
-			{
-				Place &p = l.places[static_cast<size_t>(i)];
-				if (x + p.w + 2 * kMargin > side)
-				{
-					x = 0;
-					y += row;
-					row = 0;
-				}
-				if (row == 0)
-					row = p.h + 2 * kMargin;
-				if (y + row > side)
-				{
-					fits = false;
-					break;
-				}
-				p.x = x + kMargin;
-				p.y = y + kMargin;
-				x += p.w + 2 * kMargin;
-			}
-			if (fits)
+			const bool plenty = place(static_cast<int>(l.pixels)) * l.metre >= 2.0f * enough(design);
+			l.kept = plenty ? l.pixels / 2u : l.pixels;
+			if (plenty || l.pixels >= design.pixels)
 				break;
 		}
 
@@ -1187,13 +1211,11 @@ const std::vector<Design> &designs()
 
 const Layout &layout(int design)
 {
-	static std::mutex s_lock;
-	static std::vector<std::unique_ptr<Layout>> s_made(designs().size());
-	const std::lock_guard<std::mutex> hold(s_lock);
-	std::unique_ptr<Layout> &l = s_made[static_cast<size_t>(design)];
-	if (!l)
-		l = lay(designs()[static_cast<size_t>(design)]);
-	return *l;
+	struct Made { std::once_flag once; std::unique_ptr<Layout> layout; };
+	static std::vector<Made> s_made(designs().size());
+	Made &m = s_made[static_cast<size_t>(design)]; // (each on its own: a match asks for hundreds, with many threads)
+	std::call_once(m.once, [&] { m.layout = lay(designs()[static_cast<size_t>(design)]); });
+	return *m.layout;
 }
 
 // Four numbers at a time, with the processor's own instructions for it: a sum gives each the very result it gives one alone.
@@ -2129,8 +2151,8 @@ Texel paintPoint(const Layout &l, const Dress &dress, const Poly &p, P2 f, V3 at
 
 // Fills what no face covers from its surroundings, makes the smaller levels (steeper surfaces
 // than can be shown any more come out rougher), and packs it all.
-// (both as large, uncompressed)
-void finish(std::vector<Texel> &px, std::vector<uint8_t> &covered, uint32_t size, Picture &out)
+// (both as large, uncompressed; no larger than kept)
+void finish(std::vector<Texel> &px, std::vector<uint8_t> &covered, uint32_t size, uint32_t kept, Picture &out)
 {
 	struct Level { uint32_t size; std::vector<Texel> px; std::vector<uint8_t> covered; };
 	std::vector<Level> levels;
@@ -2186,11 +2208,16 @@ void finish(std::vector<Texel> &px, std::vector<uint8_t> &covered, uint32_t size
 					a.px[i] = b.px[static_cast<size_t>(y / 2u) * b.size + x / 2u];
 			}
 	}
-	out.size = out.materialSize = size;
+	out.size = out.materialSize = kept;
 	out.color.clear();
 	out.material.clear();
 	for (Level &l : levels)
 	{
+		if (l.size > kept)
+		{
+			l = {};
+			continue;
+		}
 		std::vector<uint8_t> c(l.px.size() * 4u), m(l.px.size() * 4u);
 		auto byte = [](float v) { return static_cast<uint8_t>(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f)); };
 		for (size_t i = 0; i < l.px.size(); ++i)
@@ -2460,7 +2487,7 @@ void makeSkin(int design, const Dress &dress, Picture &out)
 			chart(order[c]);
 	};
 	together(s_threads, work);
-	finish(px, covered, l.pixels, out);
+	finish(px, covered, l.pixels, l.kept, out);
 }
 
 // Links along x: a pad on each, worn bright, the gap between, two rows of holes for the teeth;
@@ -2507,7 +2534,7 @@ void makeTrack(Picture &out)
 			t.sy = std::clamp((at(x, y + 1) - at(x, y - 1) + at(x, y + 2) - at(x, y - 2)) * 1.6f, -1.1f, 1.1f);
 		}
 	std::vector<uint8_t> covered(px.size(), 1u);
-	finish(px, covered, kTrackPixels, out);
+	finish(px, covered, kTrackPixels, kTrackPixels, out);
 }
 
 // Upper half: wire netting, of eight meshes. Below: a grating, then coils of barbed wire. Each
@@ -2562,7 +2589,7 @@ void makeLattice(Picture &out)
 			t.metal = 0.5f;
 		}
 	std::vector<uint8_t> covered(px.size(), 1u);
-	finish(px, covered, kLatticePixels, out);
+	finish(px, covered, kLatticePixels, kLatticePixels, out);
 	// Seen from afar its meshes would run together to a wall, or fade to nothing: the smaller levels
 	// have fewer and larger ones, never less than eleven points along.
 	for (size_t l = 0; l < out.color.size(); ++l)
@@ -2649,7 +2676,7 @@ void makeRock(Picture &out)
 			t.metal = 0.0f;
 		}
 	std::vector<uint8_t> covered(px.size(), 1u);
-	finish(px, covered, kRockPixels, out);
+	finish(px, covered, kRockPixels, kRockPixels, out);
 }
 
 // The tracks' shade and mud; and where it was hit or burnt, soot and rust on all of it. (The rest
@@ -2851,31 +2878,33 @@ void block7(const uint8_t px[16][4], uint8_t out[16])
 		put(step[i], i == 0 ? 3 : 4);
 }
 
-void compress(uint32_t size, std::vector<std::vector<uint8_t>> &levels)
+}
+
+void compress(uint32_t width, uint32_t height, bool bgra, std::vector<std::vector<uint8_t>> &levels)
 {
+	const size_t red = bgra ? 2u : 0u;
 	for (size_t l = 0; l < levels.size(); ++l)
 	{
-		const uint32_t e = std::max(size >> l, 1u), n = (e + 3u) / 4u;
+		const uint32_t w = std::max(width >> l, 1u), h = std::max(height >> l, 1u), n = (w + 3u) / 4u, rows = (h + 3u) / 4u;
 		const std::vector<uint8_t> from = std::move(levels[l]);
 		std::vector<uint8_t> &to = levels[l];
-		to.assign(static_cast<size_t>(n) * n * 16u, 0u);
+		to.assign(static_cast<size_t>(n) * rows * 16u, 0u);
 		std::atomic<uint32_t> next{ 0u };
 		auto work = [&] {
-			for (uint32_t y = next++; y < n; y = next++)
+			for (uint32_t y = next++; y < rows; y = next++)
 				for (uint32_t x = 0; x < n; ++x)
 				{
 					uint8_t px[16][4];
 					for (uint32_t i = 0; i < 16u; ++i)
 					{
-						const uint8_t *p = &from[(static_cast<size_t>(std::min(y * 4u + i / 4u, e - 1u)) * e + std::min(x * 4u + i % 4u, e - 1u)) * 4u];
-						px[i][0] = p[2]; px[i][1] = p[1]; px[i][2] = p[0]; px[i][3] = p[3];
+						const uint8_t *p = &from[(static_cast<size_t>(std::min(y * 4u + i / 4u, h - 1u)) * w + std::min(x * 4u + i % 4u, w - 1u)) * 4u];
+						px[i][0] = p[red]; px[i][1] = p[1]; px[i][2] = p[2u - red]; px[i][3] = p[3];
 					}
 					block7(px, &to[(static_cast<size_t>(y) * n + x) * 16u]);
 				}
 		};
 		together(n > 64u ? s_threads.load() : 1u, work);
 	}
-}
 }
 
 int count()
@@ -3083,7 +3112,7 @@ void make(int design, const float team[3], const Look &look, float treadPerUnit,
 	Builder b{ parts };
 	b.places = &l.places;
 	b.structure = d.structure;
-	b.pixels = static_cast<float>(d.pixels);
+	b.pixels = static_cast<float>(l.pixels);
 	b.pits = l.weak;
 	b.firm = static_cast<size_t>(design) >= s_scenery;
 	b.ruin = !d.structure ? 0.0f : wear == Ruined || wear == Razed ? 1.0f : wear == Damaged ? 0.22f : 0.0f;
@@ -3168,11 +3197,38 @@ void makePlainPicture(int picture, Picture &out)
 		makeSkin(designOf(picture), { (picture & 1) != 0, (picture & 2) != 0 }, out);
 }
 
-// Under soot and holes nobody misses the finest detail of the largest pictures, and they are much
-// of what is kept on disk.
+// A structure is seen damaged for a while, through smoke, and then no more: half as fine will do.
 static bool isHalved(int picture)
 {
-	return picture >= 0 && (picture & 1) != 0 && layout(designOf(picture)).pixels > 2048u;
+	return picture >= 0 && (picture & 1) != 0 && layout(designOf(picture)).kept > 128u;
+}
+
+// What it is made of: as fine as the picture for what is looked at closely, half as fine for the large.
+static uint32_t materialPixels(int picture, uint32_t size)
+{
+	if (picture < 0)
+		return picture == kLeaves ? 4u : 512u;
+	return size > 1024u || designs()[static_cast<size_t>(designOf(picture))].structure ? size / 2u : size;
+}
+
+uint64_t bytesOf(int picture, uint32_t most)
+{
+	const uint32_t whole = picture == kTracks ? kTrackPixels : picture == kLattice ? kLatticePixels : picture == kLeaves ? kLeavesPixels : picture == kRock ? kRockPixels :
+		layout(designOf(picture)).kept / (isHalved(picture) ? 2u : 1u);
+	const uint64_t color = (std::min)(whole, most), material = (std::min)(materialPixels(picture, whole), most);
+	return (color * color + material * material) * 4u / 3u; // (a byte a point, and with the smaller levels a third more)
+}
+
+void shrink(Picture &picture, uint32_t most)
+{
+	const auto drop = [most](std::vector<std::vector<uint8_t>> &levels, uint32_t &size) {
+		size_t n = 0u;
+		for (; n + 1u < levels.size() && size > most; ++n)
+			size /= 2u;
+		levels.erase(levels.begin(), levels.begin() + static_cast<std::ptrdiff_t>(n));
+	};
+	drop(picture.color, picture.size);
+	drop(picture.material, picture.materialSize);
 }
 
 void makePicture(int picture, Picture &out)
@@ -3185,12 +3241,13 @@ void makePicture(int picture, Picture &out)
 		out.color.erase(out.color.begin());
 		out.size /= 2u;
 	}
-	compress(out.size, out.color);
-	while (out.materialSize > (picture < 0 ? 512u : 1024u)) // what it is made of needs fewer points
+	while (out.materialSize > materialPixels(picture, out.size))
 	{
 		out.material.erase(out.material.begin());
 		out.materialSize /= 2u;
 	}
+	compress(out.size, out.size, true, out.color);
+	compress(out.materialSize, out.materialSize, false, out.material);
 }
 
 void packPortrait(std::vector<uint8_t> bgra, uint32_t size, Picture &out)
@@ -3211,12 +3268,12 @@ void packPortrait(std::vector<uint8_t> bgra, uint32_t size, Picture &out)
 				}
 		out.color.push_back(std::move(b));
 	}
-	compress(size, out.color);
+	compress(size, size, true, out.color);
 }
 
 uint64_t pictureKey(int picture)
 {
-	uint64_t h = 1469598103934665603ull ^ 9u; // the last figure: one more whenever the painting changes
+	uint64_t h = 1469598103934665603ull ^ 10u; // the last figure: one more whenever the painting changes
 	auto add = [&](float v) {
 		const uint32_t i = static_cast<uint32_t>(static_cast<int32_t>(std::lround(v * 4096.0f)));
 		for (int k = 0; k < 4; ++k)
@@ -3242,7 +3299,7 @@ uint64_t pictureKey(int picture)
 		add(s.at.x), add(s.at.y), add(s.at.z), add(s.reach);
 	for (const Weak &w : l.weak)
 		add(w.x), add(w.y), add(w.reach);
-	add(static_cast<float>(l.pixels));
+	add(static_cast<float>(l.pixels)), add(static_cast<float>(l.kept));
 	if (l.soldier)
 		add(1.0f); // one more whenever the painting of people changes
 	if (isHalved(picture))
@@ -3276,7 +3333,7 @@ bool loadPicture(const char *folder, int picture, Picture &out)
 		return false;
 	PictureHeader h;
 	std::vector<uint8_t> packed, raw;
-	bool good = std::fread(&h, sizeof(h), 1, file) == 1u && std::memcmp(h.what, "FMP1", 4) == 0 && h.packed < (1u << 27) && h.bytes < (1u << 27) &&
+	bool good = std::fread(&h, sizeof(h), 1, file) == 1u && std::memcmp(h.what, "FMP2", 4) == 0 && h.packed < (1u << 27) && h.bytes < (1u << 27) &&
 		h.size <= 8192u && h.materialSize <= 8192u && h.levels <= 14u && h.materialLevels <= 14u;
 	if (good)
 	{
@@ -3306,8 +3363,8 @@ bool loadPicture(const char *folder, int picture, Picture &out)
 	}
 	for (uint32_t l = 0; good && l < h.materialLevels; ++l)
 	{
-		const size_t n = std::max(h.materialSize >> l, 1u);
-		take(p.material, n * n * 4u);
+		const size_t blocks = (std::max(h.materialSize >> l, 1u) + 3u) / 4u;
+		take(p.material, blocks * blocks * 16u);
 	}
 	if (!good || at != raw.size())
 		return false;
@@ -3332,7 +3389,7 @@ bool savePicture(const char *folder, int picture, const Picture &made)
 	std::vector<uint8_t> packed(size);
 	if (compress2(packed.data(), &size, raw.data(), static_cast<uLong>(raw.size()), 1) != Z_OK)
 		return false;
-	const PictureHeader h = { { 'F', 'M', 'P', '1' }, made.size, made.materialSize, static_cast<uint32_t>(made.color.size()),
+	const PictureHeader h = { { 'F', 'M', 'P', '2' }, made.size, made.materialSize, static_cast<uint32_t>(made.color.size()),
 		static_cast<uint32_t>(made.material.size()), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(size) };
 	// Whole or not at all, even if the game is closed meanwhile.
 	const std::string path = pictureFile(folder, picture), part = path + ".part";

@@ -55,6 +55,34 @@ FrameCpuTotals takeFrameCpuTotals()
 	return t;
 }
 
+namespace
+{
+uint64_t s_graphicsMemory = 0u;
+// (an old card of 4 GB, where nothing is known)
+uint64_t shareOfMemory(uint64_t percent) { return (s_graphicsMemory ? s_graphicsMemory : uint64_t{ 4u } << 30) / 100u * percent; }
+}
+
+void noteGraphicsMemory(uint64_t bytes)
+{
+	s_graphicsMemory = bytes;
+}
+
+uint64_t graphicsMemory()
+{
+	return s_graphicsMemory;
+}
+
+// The rest is for the pictures it draws into, the game's own textures and shapes, and other programs.
+uint64_t surfaceMemoryShare()
+{
+	return shareOfMemory(50u);
+}
+
+uint64_t sharperTextureShare()
+{
+	return shareOfMemory(10u);
+}
+
 void setNativePostFXHandler(PostFXHandler *handler)
 {
 	s_handler = handler;

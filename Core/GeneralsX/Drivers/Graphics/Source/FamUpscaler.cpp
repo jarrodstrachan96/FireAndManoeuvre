@@ -2,6 +2,7 @@
 // (see FamUpscaler.h).
 
 #include "GraphicsDriver/FamLogs.h"
+#include "GraphicsDriver/FamModel.h"
 #include "GraphicsDriver/FamUpscaler.h"
 
 #include <algorithm>
@@ -864,6 +865,13 @@ void finishForUse(Job &job)
 	job.resultMips = makeMips(std::move(job.result), W2, H2);
 	if (job.maps.size() == size_t(W2) * H2 * 4)
 		job.mapsMips = makeMips(std::move(job.maps), W2, H2);
+	// GeneralsX @performance Jarrod Strachan 27/12/2026 In blocks they take a quarter of the graphics card's memory.
+	job.blocks = W2 % 4u == 0u && H2 % 4u == 0u;
+	if (job.blocks)
+	{
+		FamModel::compress(W2, H2, false, job.resultMips);
+		FamModel::compress(W2, H2, false, job.mapsMips);
+	}
 	job.result = {};
 	job.maps = {};
 }

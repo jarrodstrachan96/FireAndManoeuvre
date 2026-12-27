@@ -40,6 +40,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +51,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 
 using GeneralsX::Graphics::VulkanMetal::MslLibrary;
 using GeneralsX::Graphics::VulkanMetal::ShaderBinding;
@@ -59,7 +61,7 @@ using GeneralsX::Graphics::VulkanMetal::ShaderVarying;
 
 #define VK_INSTANCE_CALLS(X) \
 	X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFeatures2) \
-	X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) \
+	X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceMemoryProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) \
 	X(vkEnumerateDeviceExtensionProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
 	X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR) \
 	X(vkDestroySurfaceKHR)
@@ -144,6 +146,13 @@ VKAPI_ATTR VkBool32 VKAPI_CALL validationSays(VkDebugUtilsMessageSeverityFlagBit
 	return VK_FALSE;
 }
 
+// FAM_PRETEND_MEMORY=4096: as on a graphics card with so many megabytes.
+uint64_t pretended(uint64_t size)
+{
+	static const uint64_t s_most = []() { const char *is = std::getenv("FAM_PRETEND_MEMORY"); return is ? std::strtoull(is, nullptr, 10) << 20 : 0ull; }();
+	return s_most ? (std::min)(size, s_most) : size;
+}
+
 Card examine(VkPhysicalDevice device)
 {
 	Card c;
@@ -163,11 +172,6 @@ Card examine(VkPhysicalDevice device)
 	for (uint32_t i = 0u; i < n; ++i)
 		if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && c.family == ~0u)
 			c.family = i;
-	VkPhysicalDeviceMemoryProperties memory = {};
-	vkGetPhysicalDeviceMemoryProperties(device, &memory);
-	for (uint32_t i = 0u; i < memory.memoryHeapCount; ++i)
-		if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-			c.memory = (std::max)(c.memory, static_cast<uint64_t>(memory.memoryHeaps[i].size));
 	n = 0u;
 	vkEnumerateDeviceExtensionProperties(device, nullptr, &n, nullptr);
 	std::vector<VkExtensionProperties> extensions(n);
@@ -181,6 +185,18 @@ Card examine(VkPhysicalDevice device)
 		if (!there)
 			c.missing += (c.missing.empty() ? "" : ", ") + std::string(what);
 	};
+	// Its largest memory, or as much of it as the system lets one program have.
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+	VkPhysicalDeviceMemoryProperties2 memory = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2 };
+	if (has(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+		memory.pNext = &budget;
+	vkGetPhysicalDeviceMemoryProperties2(device, &memory);
+	for (uint32_t i = 0u; i < memory.memoryProperties.memoryHeapCount; ++i)
+	{
+		const VkMemoryHeap &heap = memory.memoryProperties.memoryHeaps[i];
+		if (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+			c.memory = (std::max)(c.memory, pretended(budget.heapBudget[i] ? (std::min)(heap.size, budget.heapBudget[i]) : heap.size));
+	}
 	need(c.family != ~0u, "a queue for drawing");
 	need(c.properties.apiVersion >= VK_API_VERSION_1_3, "Vulkan 1.3");
 	need(has(VK_KHR_SWAPCHAIN_EXTENSION_NAME), "showing pictures on the screen");
@@ -364,6 +380,17 @@ public:
 	static Gpu *start(uint32_t which);
 	static Gpu *get() { return s_gpu; }
 
+	// GeneralsX @performance Jarrod Strachan 27/12/2026 What we have of each of the card's memories, and what was refused.
+	struct Heap
+	{
+		uint64_t size = 0u, used = 0u;
+		uint64_t refused = ~0ull; // as much as this was not to be had, and is not asked for again before then
+		std::chrono::steady_clock::time_point until = {};
+	};
+	std::array<Heap, VK_MAX_MEMORY_HEAPS> heaps;
+	uint64_t refusals = 0u;
+	double refusedSeconds = 0.0;
+
 	bool find(const VkMemoryRequirements &need, VkMemoryPropertyFlags must, VkMemoryPropertyFlags good, bool image, Room &room);
 	void giveBack(const Room &room);
 	void later(std::function<void()> f);
@@ -546,14 +573,30 @@ bool Gpu::allocate(uint32_t type, VkDeviceSize size, bool map, VkDeviceMemory &o
 	VkMemoryAllocateFlagsInfo flags = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
 	flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 	VkMemoryAllocateInfo info = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, card.rayTracing ? &flags : nullptr, size, type };
-	if (vkAllocateMemory(device, &info, nullptr, &out) != VK_SUCCESS)
+	Heap &heap = heaps[memory.memoryTypes[type].heapIndex];
+	const auto start = std::chrono::steady_clock::now();
+	// What was refused is asked for again with every draw that needs it, in every kind of memory: dozens of calls into
+	// the driver a frame in a small scene, thousands in a match. So not more often than now and then.
+	if (start >= heap.until)
+		heap.refused = ~0ull;
+	else if (size >= heap.refused)
 		return false;
+	// (more than there is of it: some drivers grant that, and move it back and forth ever after)
+	if (heap.used + size > heap.size || vkAllocateMemory(device, &info, nullptr, &out) != VK_SUCCESS)
+	{
+		heap.refused = (std::min)(heap.refused, static_cast<uint64_t>(size));
+		heap.until = start + std::chrono::seconds(1);
+		++refusals;
+		refusedSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		return false;
+	}
 	mapped = nullptr;
 	if (map && !ok(vkMapMemory(device, out, 0u, VK_WHOLE_SIZE, 0u, &mapped), "vkMapMemory"))
 	{
 		vkFreeMemory(device, out, nullptr);
 		return false;
 	}
+	heap.used += size;
 	return true;
 }
 
@@ -604,10 +647,14 @@ bool Gpu::find(const VkMemoryRequirements &need, VkMemoryPropertyFlags must, VkM
 					}
 				}
 				Block fresh_;
-				if (pass == 1u || !allocate(type, kBlock, map, fresh_.memory, fresh_.mapped))
+				if (pass == 1u)
 					break;
+				// (a smaller one where that much is not left)
 				fresh_.size = kBlock;
-				fresh_.gaps[0u] = kBlock;
+				if (!allocate(type, kBlock, map, fresh_.memory, fresh_.mapped) &&
+					!allocate(type, fresh_.size = (std::max)(size, kBlock / 16u), map, fresh_.memory, fresh_.mapped))
+					break;
+				fresh_.gaps[0u] = fresh_.size;
 				blocks.push_back(std::move(fresh_));
 			}
 		}
@@ -623,6 +670,9 @@ void Gpu::giveBack(const Room &room)
 	if (room.block == ~0u)
 	{
 		vkFreeMemory(device, room.memory, nullptr);
+		Heap &heap = heaps[memory.memoryTypes[room.pool / 2u].heapIndex];
+		heap.used -= room.size;
+		heap.refused = ~0ull;
 		return;
 	}
 	auto &gaps = m_pools[room.pool][room.block].gaps;
@@ -965,6 +1015,8 @@ bool Gpu::open(uint32_t which)
 		return false;
 	card = i.cards[which];
 	vkGetPhysicalDeviceMemoryProperties(card.device, &memory);
+	for (uint32_t i = 0u; i < memory.memoryHeapCount; ++i)
+		heaps[i].size = pretended(memory.memoryHeaps[i].size);
 
 	VkPhysicalDeviceVulkan13Features has13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
 	VkPhysicalDeviceVulkan12Features has12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &has13 };
@@ -2868,6 +2920,28 @@ id<NSArray<id<MTLDevice>>> MTLCopyAllDevices()
 	return list;
 }
 bool famIsCardLost() { return s_cardLost; }
+uint64_t MTLDevice::currentAllocatedSize() const
+{
+	Gpu *g = Gpu::get();
+	if (!g)
+		return 0u;
+	const std::lock_guard<std::recursive_mutex> lock(g->mutex);
+	uint64_t all = 0u;
+	for (uint32_t i = 0u; i < g->memory.memoryHeapCount; ++i)
+		if (g->memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+			all += g->heaps[i].used;
+	return all;
+}
+uint64_t famTakeRefusals(double &milliseconds)
+{
+	Gpu *g = Gpu::get();
+	if (!g)
+		return 0u;
+	const std::lock_guard<std::recursive_mutex> lock(g->mutex);
+	milliseconds = g->refusedSeconds * 1000.0;
+	g->refusedSeconds = 0.0;
+	return std::exchange(g->refusals, 0u);
+}
 
 std::string famWhyNoDevice()
 {

@@ -97,8 +97,8 @@ bool isRemade(int design);
 void remake(const std::vector<Original> &originals, std::vector<Part> &parts);
 
 // What is seen of a surface, each with its mip levels. color: BC7 blocks of a picture of size x
-// size. material (RGBA, materialSize x materialSize): slope along u and v, roughness, metalness;
-// see setTextureSurface.
+// size. material (likewise, materialSize x materialSize): slope along u and v, roughness, metalness;
+// see setTextureSurface. Both are as large as the game's camera can show, and no larger.
 //
 // The skin is one picture that covers the whole model, every face in a place of its own, made from
 // the shape itself: panels and their gaps, bolts, edges rounded and worn to the metal, grime and
@@ -109,6 +109,10 @@ struct Picture
 	uint32_t size = 0, materialSize = 0;
 	std::vector<std::vector<uint8_t>> color, material;
 };
+// Leaves out the levels larger than most.
+void shrink(Picture &picture, uint32_t most);
+// The levels of any picture, four bytes a point (the first is red, or blue if bgra), as BC7 blocks.
+void compress(uint32_t width, uint32_t height, bool bgra, std::vector<std::vector<uint8_t>> &levels);
 static constexpr int kTracks = -1, kLattice = -2, kLeaves = -3, kRock = -4; // the pictures all share
 static constexpr uint32_t kTrackPixels = 512u, kLatticePixels = 1024u, kLeavesPixels = 1024u, kRockPixels = 512u;
 static constexpr uint32_t kTrackLinks = 8u; // along the track's picture
@@ -125,6 +129,8 @@ void setPace(Pace pace);
 void useThreads(unsigned each);
 // The game is closing: a picture being made is left as it is, and is worth nothing.
 void leaveUnfinished();
+// What makePicture's picture takes of the graphics card's memory, as far as shrink leaves it.
+uint64_t bytesOf(int picture, uint32_t most);
 // As above, uncompressed: color is BGRA, material as large as color.
 void makePlainPicture(int picture, Picture &out);
 // Tells whether a picture made before is still what makePicture would give.

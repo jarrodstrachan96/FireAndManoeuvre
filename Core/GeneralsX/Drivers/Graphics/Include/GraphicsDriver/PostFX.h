@@ -216,10 +216,10 @@ bool enlargeTiles4x(const uint8_t *bgra, uint32_t width, uint32_t height, bool w
 // A texture made of tiles that are enlarged already: leave it as it is.
 void keepTextureSize(IDirect3DTexture8 *texture);
 // A surface of our own in place of a texture's levels, whatever their size: BC7 blocks (mip levels
-// from size x size down), and what it is made of, point by point (RGBA mip levels from materialSize
+// from size x size down), and what it is made of, point by point (likewise, from materialSize
 // down): RG the slope of the surface along u and v (128 flat, 1 step = 1.2 / 127), B roughness, A
 // metalness. It is drawn by these instead of by a guess from its colours, and never enlarged. No
-// material: a flat picture, for the menus.
+// material: a flat picture, for the menus. May be given again, larger or smaller.
 // False: the graphics card does not take it, and the texture is as it was.
 bool setTextureSurface(IDirect3DTexture8 *texture, uint32_t size, const std::vector<std::vector<uint8_t>> &blocks, uint32_t materialSize, const std::vector<std::vector<uint8_t>> &material);
 bool prepareTextureForUpscaling(IDirect3DTexture8 *texture);
@@ -562,6 +562,12 @@ void setNativePostFXHandler(PostFXHandler *handler);
 bool isNativePostFXAvailable(IDirect3DDevice8 *device);
 bool isNativeRayTracingAvailable(IDirect3DDevice8 *device);
 bool isNativeHdrAvailable(IDirect3DDevice8 *device);
+// GeneralsX @performance Jarrod Strachan 27/12/2026 The memory of the graphics card, in bytes; 0: not known. What the game
+// only draws finer with has to fit into its share of it: a card that is full slows down to a frame a second.
+void noteGraphicsMemory(uint64_t bytes);
+uint64_t graphicsMemory();
+uint64_t surfaceMemoryShare(); // for the surfaces of our own models (setTextureSurface)
+uint64_t sharperTextureShare(); // for the game's textures enlarged (AiTextureUpscaling)
 bool applyNativePostFX(IDirect3DDevice8 *device, IDirect3DTexture8 *sceneColor, const PostFXSettings &settings);
 
 // Frame hooks. resetNativeSceneState() runs at the start of every frame;

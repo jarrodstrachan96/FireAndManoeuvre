@@ -338,6 +338,7 @@ struct GfxAdapterInfo
 	uint32_t maxTextureSize      = 8192u;
 	uint32_t maxAnisotropy       = 16u;
 	uint32_t availableTextureMem = 256u * 1024u * 1024u;
+	uint64_t graphicsMemory      = 0u; // all that one program may have of it, in bytes (0: not known)
 	bool supportsBCCompression     = false;
 	bool supportsMSAA4x            = true;
 	bool supportsGpuFixedFunction  = false;

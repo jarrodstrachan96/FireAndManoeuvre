@@ -1430,10 +1430,11 @@ void populate()
 
 void setDefaults()
 {
+	const GraphicsAbility::Start start = GraphicsAbility::start();
 	setEntry(E_POST_PROCESSING, TRUE);
-	setLevel(E_SUN_SHADOWS, 2);
+	setLevel(E_SUN_SHADOWS, start.sunShadows);
 	setLevel(E_RAY_TRACING, 0);
-	setLevel(E_AMBIENT_OCCLUSION, 2);
+	setLevel(E_AMBIENT_OCCLUSION, start.ambientOcclusion);
 	setEntry(E_PER_PIXEL_LIGHTING, TRUE);
 	setEntry(E_DYNAMIC_LIGHTS, TRUE);
 	setEntry(E_WATER_REFLECTIONS, TRUE);
@@ -1444,7 +1445,7 @@ void setDefaults()
 	setEntry(E_VIGNETTE, FALSE);
 	setEntry(E_FXAA, TRUE);
 	setLevel(E_GLOBAL_ILLUMINATION, 0);
-	setEntry(E_LIGHT_SHAFTS, TRUE);
+	setEntry(E_LIGHT_SHAFTS, start.lightShafts);
 	setEntry(E_ATMOSPHERIC_HAZE, TRUE);
 	setEntry(E_SOFT_PARTICLES, TRUE);
 	setEntry(E_HEAT_DISTORTION, TRUE);
@@ -1457,7 +1458,7 @@ void setDefaults()
 	setEntry(E_SUPERWEAPONS, TRUE);
 	setEntry(E_FULLER_TREES, TRUE);
 	setEntry(E_NATURAL_LIGHT, TRUE);
-	setEntry(E_SURFACE_REFLECTIONS, TRUE);
+	setEntry(E_SURFACE_REFLECTIONS, start.surfaceReflections);
 	setEntry(E_NEW_MODELS, TRUE);
 	setEntry(E_NEW_ANIMATIONS, TRUE);
 	setEntry(E_WIDE_VIEW, TRUE);
@@ -1475,7 +1476,7 @@ void setDefaults()
 	setEntry(E_DEPTH_OF_FIELD, FALSE);
 	setEntry(E_MOTION_BLUR, FALSE);
 	setEntry(E_LIT_SMOKE, TRUE);
-	setEntry(E_VOLUMETRIC_SMOKE, TRUE);
+	setEntry(E_VOLUMETRIC_SMOKE, start.volumetricSmoke);
 	setEntry(E_DUST_DEBRIS, TRUE);
 	setEntry(E_MATERIALS, TRUE);
 	setEntry(E_WORLD_REACTIONS, TRUE);
@@ -1491,7 +1492,7 @@ void setDefaults()
 	setEntry(E_FIRE_GLOW, TRUE);
 	setEntry(E_FIRE_LIGHTS, TRUE);
 	setEntry(E_SHOCKWAVES, TRUE);
-	setLevel(E_UPSCALING, 0);
+	setLevel(E_UPSCALING, start.upscaling);
 	setEntry(E_HDR_OUTPUT, TRUE);
 	for (Entry &e : s_entries)
 		setStrength(e, GraphicsStrength::kDefault);

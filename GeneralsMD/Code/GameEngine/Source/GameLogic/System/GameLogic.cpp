@@ -2237,7 +2237,11 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 		// are upscaled as they first come on screen, or by "Prepare All Textures". Usually a few
 		// seconds the first time a map is played; what is not done when the models are and half a
 		// minute is over carries on in the background.
-		const UnsignedInt maxTextureWaitMs = 30000, maxNetworkWaitMs = 15000;
+		// GeneralsX @performance Jarrod Strachan 27/12/2026 Nor is there any use in waiting where none gets done: an old
+		// graphics card that is busy had its player look at "0 of 128" for the half minute.
+		const UnsignedInt maxTextureWaitMs = 30000, maxNetworkWaitMs = 15000, maxStandstillMs = 6000;
+		UnsignedInt lastDone = 0;
+		long long lastDoneAt = 0;
 		const Bool textures = TheGlobalData->isAiUpscaling() && TheDisplay->famPrepareLoadedTextures();
 		const UnsignedInt total = m_loadScreen ? TheDisplay->famPrepareModels() : 0;
 		const auto waitStart = std::chrono::steady_clock::now();
@@ -2249,7 +2253,12 @@ void GameLogic::tryStartNewGame( Bool loadingSaveGame )
 			const UnsignedInt left = TheDisplay->famModelsLeft();
 			const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - waitStart ).count();
 			const Bool texturesLeft = done < queued;
-			const Bool waitForTextures = texturesLeft && !TheNetwork && waited <= (long long)maxTextureWaitMs;
+			if( done != lastDone )
+			{
+				lastDone = done;
+				lastDoneAt = waited;
+			}
+			const Bool waitForTextures = texturesLeft && !TheNetwork && waited <= (long long)maxTextureWaitMs && waited - lastDoneAt <= (long long)maxStandstillMs;
 			const Bool waitForModels = left > 0 && !(TheNetwork && waited > (long long)maxNetworkWaitMs);
 			if( !waitForTextures && !waitForModels )
 			{
