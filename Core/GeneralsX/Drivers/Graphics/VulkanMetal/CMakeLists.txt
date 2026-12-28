@@ -32,6 +32,7 @@ add_library(core_gfx_vulkan_metal STATIC
     Include/MetalOnVulkan.h
     Include/MslTranslator.h
     Include/VulkanMetalGraphicsDriver.h
+    Source/CardRecorder.h
     Source/GlslCompiler.cpp
     Source/MetalOnVulkan.cpp
     Source/MslTranslator.cpp

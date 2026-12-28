@@ -2093,22 +2093,21 @@ static float4 sceneProject(float3 p, constant PFXSceneUniforms &s)
     return float4(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5, c.z / c.w, c.w);
 }
 
+static float2 waveSlope(float2 dir, float len, float spd, float2 q, float t)
+{
+    const float k = 6.2831853 / len;
+    const float ph = dot(dir, q) * k + t * spd * sqrt(9.8 * k) * 3.0;
+    return dir * (cos(ph) * 0.055);
+}
+
 // Waves on the water, as slopes (shared by reflections and the water detail).
 static float2 waterSlope(float2 q, float t)
 {
     // Wind-driven waves of several sizes (world units), summed as slopes.
-    const float4 len = float4(41.0, 23.0, 12.7, 7.3);
-    const float4 spd = float4(1.1, 0.85, 0.7, 0.55);
-    const float2 d0 = normalize(float2(1.0, 0.35)), d1 = normalize(float2(0.6, 1.0));
-    const float2 d2 = normalize(float2(-0.8, 0.55)), d3 = normalize(float2(0.2, -1.0));
-    float2 s = float2(0.0);
-    const float2 dirs[4] = { d0, d1, d2, d3 };
-    for (int i = 0; i < 4; ++i)
-    {
-        const float k = 6.2831853 / len[i];
-        const float ph = dot(dirs[i], q) * k + t * spd[i] * sqrt(9.8 * k) * 3.0;
-        s += dirs[i] * (cos(ph) * 0.055);
-    }
+    float2 s = waveSlope(normalize(float2(1.0, 0.35)), 41.0, 1.1, q, t);
+    s += waveSlope(normalize(float2(0.6, 1.0)), 23.0, 0.85, q, t);
+    s += waveSlope(normalize(float2(-0.8, 0.55)), 12.7, 0.7, q, t);
+    s += waveSlope(normalize(float2(0.2, -1.0)), 7.3, 0.55, q, t);
     // Small chop at odd angles breaks up the pattern of the larger waves.
     const float2 e0 = normalize(float2(0.93, -0.37)), e1 = normalize(float2(-0.29, -0.96));
     s += e0 * (cos(dot(e0, q) * 1.53 + t * 3.9 + sin(dot(e1, q) * 0.4) * 1.5) * 0.032);
@@ -2316,38 +2315,40 @@ fragment float4 pfx_reflect_fs(PFXVaryings in [[stage_in]],
     if (!traced)
     {
         // Screen-space march along the reflected ray.
-        float tPrev = 0.0;
-        float tRay = 2.0;
-        for (int i = 0; i < 48 && conf == 0.0; ++i)
+        // GeneralsX @bugfix Jarrod Strachan 28/12/2026 One plain loop after the other, for the reason given at pfx_water_fs.
+        float lo = 0.0, hi = 2.0, steps = 0.0;
+        bool going = true, hit = false;
+        for (int i = 0; i < 48 && going; ++i)
         {
-            const float3 H = P + R * tRay;
+            const float3 H = P + R * hi;
             const float4 h = sceneProject(H, s);
-            if (any(h.xy <= 0.0) || any(h.xy >= 1.0) || h.w <= 0.0)
-            {
-                break;
-            }
-            const float3 seen = sceneWorldPosAt(h.xy, sceneDepth, pointSmp, s);
+            const bool inside = all(h.xy > 0.0) && all(h.xy < 1.0) && h.w > 0.0;
+            const float3 seen = sceneWorldPosAt(saturate(h.xy), sceneDepth, pointSmp, s);
             const float dh = distance(H, s.camPos.xyz), ds = distance(seen, s.camPos.xyz);
-            if (dh > ds && dh - ds < max(3.0, (tRay - tPrev) * 1.5))
+            hit = inside && dh > ds && dh - ds < max(3.0, (hi - lo) * 1.5);
+            going = inside && !hit;
+            steps = going ? steps + 1.0 : steps;
+            lo = going ? hi : lo;
+            hi = going ? hi * 1.18 + 2.0 : hi;
+        }
+        if (hit)
+        {
+            // Refine between the last two steps.
+            for (int k = 0; k < 5; ++k)
             {
-                // Refine between the last two steps.
-                float lo = tPrev, hi = tRay;
-                for (int k = 0; k < 5; ++k)
-                {
-                    const float mid = 0.5 * (lo + hi);
-                    const float3 M = P + R * mid;
-                    const float4 m = sceneProject(M, s);
-                    const float dm = distance(M, s.camPos.xyz);
-                    const float dsm = distance(sceneWorldPosAt(m.xy, sceneDepth, pointSmp, s), s.camPos.xyz);
-                    if (dm > dsm) hi = mid; else lo = mid;
-                }
-                const float4 f = sceneProject(P + R * hi, s);
-                color = sceneColor.sample(linSmp, f.xy).rgb;
-                const float2 e = min(f.xy, 1.0 - f.xy);
-                conf = smoothstep(0.0, 0.06, min(e.x, e.y)) * (1.0 - float(i) / 48.0);
+                const float mid = 0.5 * (lo + hi);
+                const float3 M = P + R * mid;
+                const float4 m = sceneProject(M, s);
+                const float dm = distance(M, s.camPos.xyz);
+                const float dsm = distance(sceneWorldPosAt(m.xy, sceneDepth, pointSmp, s), s.camPos.xyz);
+                const bool behind = dm > dsm;
+                hi = behind ? mid : hi;
+                lo = behind ? lo : mid;
             }
-            tPrev = tRay;
-            tRay = tRay * 1.18 + 2.0;
+            const float4 f = sceneProject(P + R * hi, s);
+            color = sceneColor.sample(linSmp, f.xy).rgb;
+            const float2 e = min(f.xy, 1.0 - f.xy);
+            conf = smoothstep(0.0, 0.06, min(e.x, e.y)) * (1.0 - steps / 48.0);
         }
     }
     const float cosV = saturate(dot(-V, N));
@@ -2405,21 +2406,32 @@ static float foamFbm(float2 p)
 static bool landAt(float3 Q, depth2d<float> sceneDepth, sampler pointSmp, constant PFXSceneUniforms &s)
 {
     const float4 h = sceneProject(Q, s);
-    if (any(h.xy <= 0.0) || any(h.xy >= 1.0) || h.w <= 0.0)
-    {
-        return false;
-    }
-    const float d = sceneDepth.sample(pointSmp, h.xy * s.depthScale);
-    if (d >= 0.999999)
-    {
-        return false;
-    }
+    const bool seen = all(h.xy > 0.0) && all(h.xy < 1.0) && h.w > 0.0;
+    const float d = sceneDepth.sample(pointSmp, saturate(h.xy) * s.depthScale);
     const float z = sceneWorldPos(h.xy, d, s).z;
-    return z > Q.z - 0.05 && z < Q.z + 4.0;
+    return seen && d < 0.999999 && z > Q.z - 0.05 && z < Q.z + 4.0;
+}
+
+// The search for the shore one way. range: x = water up to here, y = land from here on, z = land was found (0/1).
+static float3 shoreOut(float3 range, float radius, float3 P, float2 way, depth2d<float> sceneDepth, sampler pointSmp, constant PFXSceneUniforms &s)
+{
+    const bool land = landAt(P + float3(way * radius, 0.0), sceneDepth, pointSmp, s);
+    const float3 next = land ? float3(range.x, radius, 1.0) : float3(radius, radius, 0.0);
+    return range.z > 0.5 ? range : next;
+}
+static float3 shoreHalve(float3 range, float3 P, float2 way, depth2d<float> sceneDepth, sampler pointSmp, constant PFXSceneUniforms &s)
+{
+    const float mid = 0.5 * (range.x + range.y);
+    const bool land = landAt(P + float3(way * mid, 0.0), sceneDepth, pointSmp, s);
+    return float3(land ? range.x : mid, land ? mid : range.y, range.z);
 }
 
 // Water surface detail. Output: rgb = light added on the surface (foam, sun glints),
 // a = share of light absorbed by the water's depth.
+//
+// GeneralsX @bugfix Jarrod Strachan 28/12/2026 No tables, no loops within loops and nothing that leaves one early:
+// a graphics card keeps those in memory that its driver sets aside for the shader. A player's card (a Quadro
+// M4000M) stopped in this pass or in the reflections just before it, writing to an address where nothing known was.
 
 fragment float4 pfx_water_fs(PFXVaryings in [[stage_in]],
                              texture2d<float> sceneColor [[texture(0)]],
@@ -2472,33 +2484,27 @@ fragment float4 pfx_water_fs(PFXVaryings in [[stage_in]],
         {
             const float S = b.x;
             const float front = (10.0 + S * 0.22) * age;
-            if (r > front + 4.0)
-            {
-                continue;
-            }
+            const float reached = (r > front + 4.0) ? 0.0 : 1.0;
             const float lambda = 5.0 + S * 0.08;
             const float behind = front - r;
-            const float env = smoothstep(-4.0, 0.0, behind) * exp(-max(behind, 0.0) / (lambda * 1.6)) * fade * b.y;
+            const float env = smoothstep(-4.0, 0.0, behind) * exp(-max(behind, 0.0) / (lambda * 1.6)) * fade * b.y * reached;
             const float amp = env * (0.35 + S * 0.02) / (1.0 + r / (S * 0.5 + 4.0));
             rsl += dir * (amp * cos(6.2831853 * behind / lambda) * 6.2831853 / lambda);
             const float patch = S * (0.22 + 0.05 * age) + 3.0;
-            rfoam += b.y * fade * (1.0 - smoothstep(0.2 * patch, patch, r)) * (1.0 - 0.7 * smoothstep(0.0, life * 0.8, age));
+            rfoam += b.y * fade * (1.0 - smoothstep(0.2 * patch, patch, r)) * (1.0 - 0.7 * smoothstep(0.0, life * 0.8, age)) * reached;
             rfoam += env * 0.6 * exp(-behind * behind / 3.0) * (1.0 - smoothstep(0.5, 3.0, age));
         }
         else
         {
             const float W = b.x;
             const float front = W * 0.35 + (2.5 + W * 0.12) * age;
-            if (r > front + 3.0)
-            {
-                continue;
-            }
+            const float reached = (r > front + 3.0) ? 0.0 : 1.0;
             const float behind = front - r;
-            const float crest = exp(-behind * behind / 2.5) * fade * b.y;
+            const float crest = exp(-behind * behind / 2.5) * fade * b.y * reached;
             rsl += dir * (crest * 0.4 * sin(behind * 2.5));
             rfoam += crest * 0.3 * (1.0 - smoothstep(0.0, life * 0.7, age));
             const float trail = W * (0.3 + 0.1 * age);
-            rfoam += b.y * fade * (1.0 - smoothstep(0.3 * trail, trail, r)) * exp(-age / (life * 0.3)) * 0.8;
+            rfoam += b.y * fade * (1.0 - smoothstep(0.3 * trail, trail, r)) * exp(-age / (life * 0.3)) * 0.8 * reached;
         }
     }
     rsl *= rk;
@@ -2529,34 +2535,22 @@ fragment float4 pfx_water_fs(PFXVaryings in [[stage_in]],
     float shore = 12.6, coast = 0.0; // coast: how much of the way round there is land, 0..1
     if (!noBottom && below < 14.0)
     {
-        const float radii[6] = { 0.0, 0.75, 1.75, 3.5, 6.5, 11.0 };
         float sum = 0.0;
         for (int di = 0; di < 10; ++di)
         {
             const float a = float(di) * 0.62831853 + 0.2;
             const float2 way = float2(cos(a), sin(a));
-            float found = 16.0;
-            for (int ri = 1; ri < 6; ++ri)
-            {
-                if (landAt(P + float3(way * radii[ri], 0.0), sceneDepth, pointSmp, s))
-                {
-                    float lo = radii[ri - 1], hi = radii[ri];
-                    for (int n = 0; n < 4; ++n)
-                    {
-                        const float mid = 0.5 * (lo + hi);
-                        if (landAt(P + float3(way * mid, 0.0), sceneDepth, pointSmp, s))
-                        {
-                            hi = mid;
-                        }
-                        else
-                        {
-                            lo = mid;
-                        }
-                    }
-                    found = 0.5 * (lo + hi);
-                    break;
-                }
-            }
+            float3 range = float3(0.0);
+            range = shoreOut(range, 0.75, P, way, sceneDepth, pointSmp, s);
+            range = shoreOut(range, 1.75, P, way, sceneDepth, pointSmp, s);
+            range = shoreOut(range, 3.5, P, way, sceneDepth, pointSmp, s);
+            range = shoreOut(range, 6.5, P, way, sceneDepth, pointSmp, s);
+            range = shoreOut(range, 11.0, P, way, sceneDepth, pointSmp, s);
+            range = shoreHalve(range, P, way, sceneDepth, pointSmp, s);
+            range = shoreHalve(range, P, way, sceneDepth, pointSmp, s);
+            range = shoreHalve(range, P, way, sceneDepth, pointSmp, s);
+            range = shoreHalve(range, P, way, sceneDepth, pointSmp, s);
+            const float found = range.z > 0.5 ? 0.5 * (range.x + range.y) : 16.0;
             sum += exp(-0.6 * found);
             coast += 0.1 * (1.0 - smoothstep(8.0, 11.0, found));
         }
