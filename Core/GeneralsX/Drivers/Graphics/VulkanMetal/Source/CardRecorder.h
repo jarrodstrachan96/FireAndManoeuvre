@@ -72,7 +72,9 @@ struct RecordedWork
 	int64_t begun = 0, sent = 0, done = 0;
 	bool shown = false; // ends with a picture on the screen
 	std::vector<RecordedPass> passes;
+	std::vector<uint8_t> came; // how far the card came with each step (see StepCame), if that was looked into
 };
+enum StepCame : uint8_t { kStepNotBegun = 0u, kStepBegun = 1u, kStepDone = 2u };
 
 // Left in the card's own list of commands, so that it can say how far it came.
 struct CardMark
@@ -130,6 +132,52 @@ public:
 		if (m_works.size() > 40u)
 			m_works.pop_front();
 	}
+
+	// GeneralsX @feature Jarrod Strachan 29/12/2026 The work that the card died in, and the one before it, kept however much is sent
+	// after. A player's card died 300 ms before the driver told: 28 works later, all of which it had called done. The log then held
+	// every step of the last few, which the card had never seen.
+	void cut(uint64_t number, std::vector<uint8_t> came)
+	{
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		if (!m_cut.empty())
+			return;
+		for (auto w = m_works.begin(); w != m_works.end(); ++w)
+			if (w->number == number)
+			{
+				w->came = std::move(came);
+				if (w != m_works.begin())
+					m_cut.push_back(*std::prev(w));
+				m_cut.push_back(*w);
+				m_cutAt = recorderNow();
+				return;
+			}
+	}
+	// (it went on after all)
+	void notCut()
+	{
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		m_cut.clear();
+	}
+	// In a few words, for the report itself; empty if it is not known.
+	std::string whereCut()
+	{
+		const std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_cut.empty())
+			return std::string();
+		const RecordedWork &w = m_cut.back();
+		size_t i = 0u;
+		while (i < w.came.size() && w.came[i] == kStepDone)
+			++i;
+		char t[160];
+		if (w.came.empty())
+			std::snprintf(t, sizeof(t), "work %llu of %zu steps, not known in which", static_cast<unsigned long long>(w.number), w.passes.size());
+		else if (i < w.came.size() && i < w.passes.size())
+			std::snprintf(t, sizeof(t), "step %zu of %zu, %.60s (%s), work %llu", i + 1u, w.passes.size(), w.passes[i].name, w.came[i] == kStepBegun ? "begun" : "not begun",
+				static_cast<unsigned long long>(w.number));
+		else
+			std::snprintf(t, sizeof(t), "after step %zu of %zu, work %llu", i, w.passes.size(), static_cast<unsigned long long>(w.number));
+		return t;
+	}
 	void done(uint64_t number)
 	{
 		const std::lock_guard<std::mutex> lock(m_mutex);
@@ -152,26 +200,13 @@ public:
 	template <class Where> void write(FILE *f, int64_t lost, Where &&where)
 	{
 		const std::lock_guard<std::mutex> lock(m_mutex);
-		std::fprintf(f, "\nWORK GIVEN TO THE CARD (times in ms before it stopped; the newest last)\n");
-		size_t waiting = 0u;
-		for (const RecordedWork &w : m_works)
-			waiting += w.done == 0 ? 1u : 0u;
-		size_t i = 0u;
-		for (const RecordedWork &w : m_works)
+		const auto steps = [&](const RecordedWork &w)
 		{
-			std::fprintf(f, "work %llu: begun %lld, sent %lld, ", static_cast<unsigned long long>(w.number), static_cast<long long>(lost - w.begun), static_cast<long long>(lost - w.sent));
-			if (w.done)
-				std::fprintf(f, "done %lld", static_cast<long long>(lost - w.done));
-			else
-				std::fprintf(f, "NOT DONE");
-			std::fprintf(f, ", %zu passes%s\n", w.passes.size(), w.shown ? ", shown on the screen" : "");
-			// (each step of what was not done, and of the last few that were; it is the oldest of these that the card stopped in)
-			if (++i + waiting + 3u <= m_works.size() || std::ftell(f) > kMostOfLog - 40000)
-				continue;
-			uint32_t n = 0u;
-			for (const RecordedPass &p : w.passes)
+			static const char *const kCame[] = { "NOT BEGUN  ", "NOT DONE   ", "done       " };
+			for (size_t i = 0u; i < w.passes.size(); ++i)
 			{
-				std::fprintf(f, "  %3u  %-34s %5u x %-5u %4u draws ", ++n, p.name, p.width, p.height, p.draws);
+				const RecordedPass &p = w.passes[i];
+				std::fprintf(f, "  %3zu  %s%-34s %5u x %-5u %4u draws ", i + 1u, w.came.empty() ? "" : i < w.came.size() ? kCame[w.came[i] % 3u] : "?          ", p.name, p.width, p.height, p.draws);
 				for (const char *s : p.shaders)
 					if (s)
 						std::fprintf(f, " %s", s);
@@ -180,6 +215,39 @@ public:
 				const std::string at = p.target ? where(p.target) : std::string();
 				std::fprintf(f, "%s%s\n", at.empty() ? "" : ", into ", at.c_str());
 			}
+		};
+		if (!m_cut.empty())
+		{
+			std::fprintf(f, "\nTHE WORK THAT THE CARD DIED IN (found %lld ms before the driver told of it), after the one before it\n", static_cast<long long>(lost - m_cutAt));
+			for (const RecordedWork &w : m_cut)
+			{
+				std::fprintf(f, "work %llu: begun %lld, sent %lld, %zu passes\n", static_cast<unsigned long long>(w.number), static_cast<long long>(lost - w.begun),
+					static_cast<long long>(lost - w.sent), w.passes.size());
+				steps(w);
+			}
+		}
+		std::fprintf(f, "\nWORK GIVEN TO THE CARD (times in ms before it stopped; the newest last)\n");
+		size_t waiting = 0u;
+		for (const RecordedWork &w : m_works)
+			waiting += w.done == 0 ? 1u : 0u;
+		size_t i = 0u;
+		const RecordedWork *last = nullptr;
+		for (const RecordedWork &w : m_works)
+		{
+			std::fprintf(f, "work %llu: begun %lld, sent %lld, ", static_cast<unsigned long long>(w.number), static_cast<long long>(lost - w.begun), static_cast<long long>(lost - w.sent));
+			if (w.done)
+				std::fprintf(f, "done %lld", static_cast<long long>(lost - w.done));
+			else
+				std::fprintf(f, "NOT DONE");
+			std::fprintf(f, ", %zu passes%s\n", w.passes.size(), w.shown ? ", shown on the screen" : "");
+			if (last)
+				tellChanges(f, *last, w);
+			last = &w;
+			// (each step of what was not done, and of the last few that were; it is the oldest of these that the card stopped in,
+			// if it is not known better)
+			if (++i + (m_cut.empty() ? waiting + 3u : 1u) <= m_works.size() || std::ftell(f) > kMostOfLog - 40000)
+				continue;
+			steps(w);
 		}
 		// The most important stands at the top, and there is only so much room (see kMostOfLog): so these two lists end where it does.
 		if (!m_shaders.empty())
@@ -196,12 +264,32 @@ public:
 	}
 
 private:
+	// Which steps this work has more or fewer of than the one before.
+	static void tellChanges(FILE *f, const RecordedWork &before, const RecordedWork &w)
+	{
+		std::map<std::string, int> more;
+		for (const RecordedPass &p : w.passes)
+			++more[p.name];
+		for (const RecordedPass &p : before.passes)
+			--more[p.name];
+		bool any = false;
+		for (const auto &x : more)
+			if (x.second)
+			{
+				std::fprintf(f, "%s%+d %s", any ? ", " : "       steps: ", x.second, x.first.c_str());
+				any = true;
+			}
+		if (any)
+			std::fprintf(f, "\n");
+	}
 	static constexpr size_t kMarks = 1u << 17;
 	static constexpr long kMostOfLog = 112000; // a crash report takes along the last 120000 bytes of a log, no more (Report.cpp)
 	std::mutex m_mutex;
 	std::set<std::string> m_names;
 	std::deque<std::pair<int64_t, std::string>> m_events;
 	std::deque<RecordedWork> m_works;
+	std::vector<RecordedWork> m_cut;
+	int64_t m_cutAt = 0;
 	std::map<std::string, std::string> m_shaders;
 	std::once_flag m_marksMade;
 	std::unique_ptr<CardMark[]> m_marks;

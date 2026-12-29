@@ -56,10 +56,10 @@ jobs:
           draw night_rays RT=3 HOUR=night MANYLIGHTS=1 SMOKY=20
           draw storm RT=2 HOUR=storm RAIN=1 WET=1 SMOKY=10
           draw freed_while_drawn RT=0 TANKS=1 MAT=1 TERRTEX=1 TERRPS=1 FREED=1
-          draw card_lost RT=0 FAM_PRETEND_LOST=20 FAM_CARD_WATCH=1
+          draw card_lost RT=0 FAM_PRETEND_CUT=15 FAM_PRETEND_LOST=20 FAM_CARD_WATCH=1
           grep -q "card stopped in: a pretended loss" pictures/card_lost.log || { echo "a lost card is not told of"; bad=1; }
           cp ~/.cache/FireAndManoeuvre/logs/vulkan.log pictures/ || bad=1
-          for part in "watched closer 1" "NOT DONE" "pfx_vs/pfx_composite_fs" "memory taken"; do
+          for part in "watched closer 1" "the card died in: step" "NOT DONE" "NOT BEGUN" "pfx_vs/pfx_composite_fs" "memory taken"; do
             grep -q "$part" pictures/vulkan.log || { echo "the log of the lost card lacks: $part"; bad=1; }
           done
           head -c 6000 pictures/vulkan.log

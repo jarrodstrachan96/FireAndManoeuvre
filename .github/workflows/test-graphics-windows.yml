@@ -82,7 +82,7 @@ jobs:
             enhanced_freed = @{ DRIVER = "enhanced"; RT = "0"; TANKS = "1"; MAT = "1"; TERRTEX = "1"; TERRPS = "1"; FREED = "1"; SCREENDUMP = "1"; DUMPAT = "6" }
             best_there_is  = @{ RT = "0"; SCREENDUMP = "1"; DUMPAT = "6" }
             d3d11          = @{ DRIVER = "d3d11"; RT = "0"; DUMPAT = "6" }
-            card_lost      = @{ DRIVER = "enhanced"; RT = "0"; SCREENDUMP = "1"; DUMPAT = "6"; FAM_PRETEND_LOST = "20"; FAM_CARD_WATCH = "1" }
+            card_lost      = @{ DRIVER = "enhanced"; RT = "0"; SCREENDUMP = "1"; DUMPAT = "6"; FAM_PRETEND_CUT = "15"; FAM_PRETEND_LOST = "20"; FAM_CARD_WATCH = "1" }
           }
           $bad = 0
           foreach ($name in $tests.Keys) {
@@ -100,7 +100,7 @@ jobs:
           $log = "$env:LOCALAPPDATA\FireAndManoeuvre\Logs\vulkan.log"
           if (Test-Path $log) {
             Copy-Item $log pictures\
-            foreach ($part in "watched closer 1", "NOT DONE", "pfx_vs/pfx_composite_fs", "memory taken") {
+            foreach ($part in "watched closer 1", "the card died in: step", "NOT DONE", "NOT BEGUN", "pfx_vs/pfx_composite_fs", "memory taken") {
               if (-not (Select-String -Path $log -SimpleMatch $part -Quiet)) { Write-Host "the log of the lost card lacks: $part"; $bad = 1 }
             }
             Get-Content $log | Select-Object -First 60

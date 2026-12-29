@@ -65,6 +65,9 @@ using GeneralsX::Graphics::VulkanMetal::CardRecorder;
 using GeneralsX::Graphics::VulkanMetal::MslLibrary;
 using GeneralsX::Graphics::VulkanMetal::RecordedPass;
 using GeneralsX::Graphics::VulkanMetal::RecordedWork;
+using GeneralsX::Graphics::VulkanMetal::kStepBegun;
+using GeneralsX::Graphics::VulkanMetal::kStepDone;
+using GeneralsX::Graphics::VulkanMetal::kStepNotBegun;
 using GeneralsX::Graphics::VulkanMetal::ShaderBinding;
 using GeneralsX::Graphics::VulkanMetal::ShaderEntry;
 using GeneralsX::Graphics::VulkanMetal::ShaderStage;
@@ -354,7 +357,7 @@ struct Card
 	uint64_t memory = 0u;
 	bool usable = false, rayTracing = false, pushDescriptors = false, portability = false;
 	bool tellsFaults = false, tellsPlace = false, tellsAddresses = false; // what went wrong, in which pass and where, should it stop answering
-	bool tellsShaders = false, findsErrors = false, tellsBudget = false; // (see Gpu::closer)
+	bool tellsShaders = false, tellsBudget = false; // (see Gpu::closer)
 	uint32_t scratchAlignment = 256u;
 	std::string missing; // what it lacks of all that is needed
 };
@@ -390,6 +393,18 @@ void pretendLoss()
 	static uint64_t s_done = 0u; // (only the thread that waits for the work comes here)
 	if (s_after && ++s_done == s_after)
 		ok(VK_ERROR_DEVICE_LOST, kPretendedLoss);
+}
+// FAM_PRETEND_CUT=15: as if it died in the middle of the work before that without a word, and called all that came after done.
+void pretendCut(std::vector<uint64_t> &told, bool already)
+{
+	static const uint64_t s_after = []() { const char *is = std::getenv("FAM_PRETEND_CUT"); return is ? std::strtoull(is, nullptr, 10) : 0ull; }();
+	static uint64_t s_done = 0u; // (as above)
+	if (!s_after || ++s_done < s_after)
+		return;
+	const size_t steps = told.size() / 4u - 1u;
+	for (size_t i = already ? 0u : 2u + steps / 2u * 2u + 1u; i * 2u + 1u < told.size(); ++i)
+		told[i * 2u + 1u] = 0u;
+	told[3] = 0u;
 }
 
 Card examine(VkPhysicalDevice device)
@@ -468,13 +483,6 @@ Card examine(VkPhysicalDevice device)
 		VkPhysicalDeviceFeatures2 asked = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &shaders };
 		vkGetPhysicalDeviceFeatures2(device, &asked);
 		c.tellsShaders = shaders.pipelineExecutableInfo == VK_TRUE;
-	}
-	if (has(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME))
-	{
-		VkPhysicalDeviceDiagnosticsConfigFeaturesNV finds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV };
-		VkPhysicalDeviceFeatures2 asked = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &finds };
-		vkGetPhysicalDeviceFeatures2(device, &asked);
-		c.findsErrors = finds.diagnosticsConfig == VK_TRUE;
 	}
 	const bool rays = has(VK_KHR_RAY_QUERY_EXTENSION_NAME) && has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
 	if (rays)
@@ -652,7 +660,10 @@ public:
 	VkPipelineCache pipelines = VK_NULL_HANDLE;
 	bool pushes = false, longIntegers = false;
 	// GeneralsX @feature Jarrod Strachan 28/12/2026 For two weeks after a card stopped answering, all that may help to find out why, though it
-	// costs some speed: a mark at every draw, what the driver made of each shader, and NVIDIA's own search for errors.
+	// costs some speed: a mark at every draw, the times of each step (3 in 100 slower on the Mac; see seeThrough), and what the driver
+	// made of each shader.
+	// GeneralsX @bugfix Jarrod Strachan 29/12/2026 No longer NVIDIA's own search for errors (VK_NV_device_diagnostics_config): on the one
+	// card that stopped with it, it told nothing, and the marks, which had come back without it, did not.
 	bool closer = false;
 	VkDeviceSize offsetStep = 256u; // where a buffer may be read from: multiples of this (FAM_VK_CHECK=1: of 256, the most any card asks for)
 
@@ -682,6 +693,7 @@ public:
 	VkSampler sampler(const MTLSamplerDescriptor &d, bool compare);
 	void savePipelines(bool now);
 	void idle();
+	void settle();
 
 	std::recursive_mutex mutex; // guards everything below
 	std::vector<VkImageMemoryBarrier> fresh;
@@ -716,7 +728,10 @@ private:
 	bool allocate(uint32_t type, VkDeviceSize size, bool map, VkDeviceMemory &out, void *&mapped);
 	std::thread::id m_closer;
 	bool m_closed = false, m_gone = false;
+	uint32_t m_seenThrough = 0u; // how many works in a row the card proved to have done (see seeThrough)
+	bool m_cut = false;
 	void land();
+	bool seeThrough(const Context &c, bool finished);
 	void close();
 	bool open(uint32_t which);
 };
@@ -728,7 +743,9 @@ struct Context
 	VkCommandPool pool = VK_NULL_HANDLE;
 	VkCommandBuffer cb = VK_NULL_HANDLE, before = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
-	VkQueryPool times = VK_NULL_HANDLE; // when it began and ended
+	VkQueryPool times = VK_NULL_HANDLE; // when it began and ended, then the same of each step
+	static constexpr uint32_t kSteps = 128u;
+	uint32_t steps = 0u; // how many of them were given
 	std::vector<VkDescriptorPool> sets;
 	size_t set = 0u;
 	std::vector<id<MTLBuffer>> pages; // numbers handed over with the commands
@@ -1066,12 +1083,13 @@ Context *Gpu::context()
 		}
 		c->cb = two[0];
 		c->before = two[1];
-		const VkQueryPoolCreateInfo times = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0u, VK_QUERY_TYPE_TIMESTAMP, 2u, 0u };
+		const VkQueryPoolCreateInfo times = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0u, VK_QUERY_TYPE_TIMESTAMP, 2u + 2u * Context::kSteps, 0u };
 		if (card.properties.limits.timestampComputeAndGraphics)
 			ok(vkCreateQueryPool(device, &times, nullptr, &c->times), "vkCreateQueryPool");
 	}
 	if (c->times)
-		vkResetQueryPool(device, c->times, 0u, 2u);
+		vkResetQueryPool(device, c->times, 0u, 2u + 2u * Context::kSteps);
+	c->steps = 0u;
 	c->number = nextNumber++;
 	live.insert(c->number);
 	VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
@@ -1176,6 +1194,7 @@ void Gpu::submit(Context *c, const id<MTLCommandBuffer> &cb)
 	}
 	vkResetFences(device, 1u, &c->fence);
 	cb->vk->record.shown = static_cast<bool>(cb->shown);
+	c->steps = closer ? static_cast<uint32_t>(cb->vk->record.passes.size()) : 0u;
 	s_recorder.sent(std::move(cb->vk->record));
 	const bool sent = ok(vkQueueSubmit(queue, 1u, &info, c->fence), "vkQueueSubmit");
 	if (cb->shown && sent)
@@ -1207,6 +1226,43 @@ void Gpu::submit(Context *c, const id<MTLCommandBuffer> &cb)
 	m_sent.notify_all();
 }
 
+// GeneralsX @feature Jarrod Strachan 29/12/2026 Did the card really do it? A driver may call work done that a dying card never did, and tell
+// of the loss only later: some 300 ms and 28 works later on one player's computer. The times that the card writes at the start and
+// the end of the work (and, when watched closer, of each step) do not lie: where they are missing, it died. The driver is then asked at once.
+bool Gpu::seeThrough(const Context &c, bool finished)
+{
+	if (!c.times)
+		return finished && !s_cardLost;
+	const uint32_t steps = (std::min)(c.steps, Context::kSteps), n = 2u + 2u * steps;
+	std::vector<uint64_t> told(n * 2u); // time, and whether there is one
+	vkGetQueryPoolResults(device, c.times, 0u, n, told.size() * 8u, told.data(), 16u, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+	pretendCut(told, m_cut);
+	if (finished && told[3])
+	{
+		++m_seenThrough;
+		if (m_cut)
+			s_recorder.notCut();
+		m_cut = false;
+		return true;
+	}
+	// (a card that never tells its times proves nothing)
+	if (m_cut || m_seenThrough < 10u)
+		return finished && !m_cut && !s_cardLost;
+	m_cut = true;
+	std::vector<uint8_t> came(steps);
+	for (uint32_t i = 0u; i < steps; ++i)
+		came[i] = told[(3u + 2u * i) * 2u + 1u] ? kStepDone : told[(2u + 2u * i) * 2u + 1u] ? kStepBegun : kStepNotBegun;
+	s_recorder.cut(c.number, std::move(came));
+	if (finished)
+	{
+		const std::lock_guard<std::recursive_mutex> lock(mutex);
+		const bool well = ok(vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
+		s_recorder.event("work %llu was called done, but the card did not do all of it; the driver %s", static_cast<unsigned long long>(c.number),
+			well ? "knows of nothing wrong" : "now tells that the card is lost");
+	}
+	return false;
+}
+
 // Its own thread: waits for each command buffer in turn, and tells who asked.
 void Gpu::land()
 {
@@ -1224,9 +1280,11 @@ void Gpu::land()
 			}
 			one = m_flying.front();
 		}
-		if (!ok(vkWaitForFences(device, 1u, &one.first->fence, VK_TRUE, ~0ull), "vkWaitForFences"))
+		const bool sent = !one.second->failed;
+		const bool finished = ok(vkWaitForFences(device, 1u, &one.first->fence, VK_TRUE, ~0ull), "vkWaitForFences");
+		if (!finished)
 			one.second->failed = true;
-		else if (!s_cardLost)
+		if (sent && seeThrough(*one.first, finished))
 		{
 			s_lastFinished = nowMs();
 			s_recorder.done(one.first->number);
@@ -1274,6 +1332,13 @@ void Gpu::idle()
 	std::unique_lock<std::recursive_mutex> lock(mutex);
 	m_landed.wait(lock, [&]() { return m_flying.empty(); });
 	vkDeviceWaitIdle(device);
+}
+
+// Of a lost card: until all that was sent has been looked at, but not for long.
+void Gpu::settle()
+{
+	std::unique_lock<std::recursive_mutex> lock(mutex);
+	m_landed.wait_for(lock, std::chrono::milliseconds(500), [&]() { return m_flying.empty(); });
 }
 
 VkSampler Gpu::sampler(const MTLSamplerDescriptor &d, bool compare)
@@ -1418,14 +1483,6 @@ bool Gpu::open(uint32_t which)
 		extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
 		f.pNext = &shaders;
 	}
-	VkPhysicalDeviceDiagnosticsConfigFeaturesNV finds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV, f.pNext, VK_TRUE };
-	VkDeviceDiagnosticsConfigCreateInfoNV how = { VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV, &finds,
-		VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV };
-	if (closer && card.findsErrors)
-	{
-		extensions.push_back(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME);
-		f.pNext = &how;
-	}
 	const float priority = 1.0f;
 	VkDeviceQueueCreateInfo q = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0u, card.family, 1u, &priority };
 	VkDeviceCreateInfo info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f, 0u, 1u, &q };
@@ -1437,7 +1494,7 @@ bool Gpu::open(uint32_t which)
 		// (watching must never be what keeps the game from starting)
 		f.pNext = usual;
 		info.enabledExtensionCount = static_cast<uint32_t>(usualExtensions);
-		card.tellsShaders = card.findsErrors = false;
+		card.tellsShaders = false;
 		s_recorder.event("the driver refused the closer watch (%d)", static_cast<int>(made));
 		made = vkCreateDevice(card.device, &info, nullptr, &device);
 	}
@@ -2222,11 +2279,15 @@ void VkPartsOfCommandBuffer::passBegins(const char *name, uint32_t width, uint32
 	p.height = height;
 	p.target = reinterpret_cast<uint64_t>(target);
 	record.passes.push_back(p);
+	if (c->times && Gpu::get()->closer && record.passes.size() <= Context::kSteps)
+		vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->times, static_cast<uint32_t>(record.passes.size()) * 2u);
 	if (vkCmdSetCheckpointNV)
 		vkCmdSetCheckpointNV(cb, s_recorder.mark({ name, record.number, static_cast<uint32_t>(record.passes.size()) }));
 }
 void VkPartsOfCommandBuffer::passEnds()
 {
+	if (c->times && Gpu::get()->closer && !record.passes.empty() && record.passes.size() <= Context::kSteps)
+		vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->times, static_cast<uint32_t>(record.passes.size()) * 2u + 1u);
 	if (vkCmdSetCheckpointNV && !record.passes.empty())
 		vkCmdSetCheckpointNV(cb, s_recorder.mark({ record.passes.back().name, record.number, static_cast<uint32_t>(record.passes.size()), 0u, true }));
 }
@@ -2720,7 +2781,14 @@ bool MTLRenderCommandEncoder::State::prepare(MTLPrimitiveType type)
 		switch (q.b.kind)
 		{
 		case ShaderBinding::FixedSampler:
-			continue;
+			// GeneralsX @bugfix Jarrod Strachan 29/12/2026 A sampler written into a shader must be pushed like the rest, although
+			// its layout holds it already. NVIDIA's cards were left to use whatever that place held before. (A set from a pool
+			// has it from the start, and must not be given it.)
+			if (!g.pushes || !moved)
+				continue;
+			images[n] = { q.fixed, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+			w.pImageInfo = &images[n];
+			break;
 		case ShaderBinding::Texture:
 		{
 			if (!all && !(x.dirtyTextures & bit))
@@ -3425,8 +3493,8 @@ void writeCardLog(Gpu &g, const std::vector<std::pair<std::string, std::string>>
 	const VkPhysicalDeviceProperties &p = g.card.properties;
 	std::fprintf(f, "THE GRAPHICS CARD STOPPED ANSWERING, %s\n%s, Vulkan %u.%u.%u, driver 0x%08x, card %04x:%04x\n", when, p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
 		VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion, p.vendorID, p.deviceID);
-	std::fprintf(f, "it can tell: faults %d, how far it came %d, what is where %d, its shaders %d, errors in them %d; watched closer %d; ray tracing %d, push descriptors %d\n",
-		g.card.tellsFaults, vkGetQueueCheckpointDataNV != nullptr, s_places.on, g.card.tellsShaders, g.card.findsErrors, g.closer, g.card.rayTracing, g.pushes);
+	std::fprintf(f, "it can tell: faults %d, how far it came %d, what is where %d, its shaders %d; watched closer %d; ray tracing %d, push descriptors %d\n",
+		g.card.tellsFaults, vkGetQueueCheckpointDataNV != nullptr, s_places.on, g.card.tellsShaders, g.closer, g.card.rayTracing, g.pushes);
 	for (const auto &x : facts)
 		std::fprintf(f, "%s: %s\n", x.first.c_str(), x.second.c_str());
 
@@ -3440,6 +3508,8 @@ void writeCardLog(Gpu &g, const std::vector<std::pair<std::string, std::string>>
 			static_cast<unsigned long long>(x.vendorFaultData), static_cast<unsigned long long>(x.vendorFaultData));
 
 	std::fprintf(f, "\nHOW FAR EACH PART OF THE CARD CAME (0x1: commands read; 0x2000: all of it done)\n");
+	if (marks.empty())
+		std::fprintf(f, "the driver tells of nothing\n");
 	for (const VkCheckpointDataNV &x : marks)
 		std::fprintf(f, "0x%x  %s\n", static_cast<unsigned>(x.stage), x.pCheckpointMarker ? static_cast<const CardMark *>(x.pCheckpointMarker)->text().c_str() : "nothing");
 
@@ -3471,7 +3541,10 @@ std::vector<std::pair<std::string, std::string>> famCardLostFacts()
 	if (!g || !in)
 		return facts;
 	char text[128];
-	const int64_t before = s_lastFinished ? s_lostAt - s_lastFinished : -1;
+	g->settle();
+	if (const std::string died = s_recorder.whereCut(); !died.empty())
+		facts.emplace_back("the card died in", died);
+	const int64_t before = s_lastFinished ? (std::max)(s_lostAt - s_lastFinished, int64_t(0)) : -1;
 	std::snprintf(text, sizeof(text), "%s, %lld ms after the last finished work", in, static_cast<long long>(before));
 	facts.emplace_back("card stopped in", text);
 	std::vector<VkDeviceFaultAddressInfoEXT> places;
