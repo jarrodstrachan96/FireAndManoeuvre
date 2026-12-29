@@ -124,7 +124,7 @@ private:
 		return have && have->length >= bytes ? have : m_device->newBufferWithLength_options(bytes, where);
 	}
 
-	bool runLocked(const U::Model &m, const int16_t *rgb, uint32_t w, uint32_t h, std::vector<int16_t> &out48, bool gently)
+	bool runLocked(const U::Model &m, const int16_t *rgb, uint32_t w, uint32_t h, std::vector<int16_t> &out48, bool background)
 	{
 		if (w < 1u || h < 1u || w > 1024u || h > 1024u)
 			return false;
@@ -150,6 +150,7 @@ private:
 		// How much fits in that time goes by the quickest work seen: a card that was idle takes a while to wake up, and
 		// going by that would make the slices ever smaller without making them any quicker.
 		constexpr double kSmallest = 2.0e7, kLargest = 4.0e9, kFirst = 5.0e8, kGentleMs = 1.5, kGentleShare = 0.1, kFullMs = 60.0;
+		bool gently = background && !U::inAHurry();
 		const auto sliceNow = [&]() { return m_msPerWork > 0.0 ? std::clamp((gently ? kGentleMs : kFullMs) / m_msPerWork, kSmallest, kLargest) : kFirst; };
 		auto lastSent = std::chrono::steady_clock::now();
 		std::deque<std::pair<id<MTLCommandBuffer>, double>> flying;
@@ -185,6 +186,7 @@ private:
 			cb->commit();
 			flying.push_back({ cb, work });
 			cb = nil;
+			gently = background && !U::inAHurry();
 			while (flying.size() > (gently ? 0u : 2u))
 				waitOne();
 			if (gently)

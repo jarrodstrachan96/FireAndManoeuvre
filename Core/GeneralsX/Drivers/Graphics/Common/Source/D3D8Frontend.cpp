@@ -5465,12 +5465,13 @@ bool enlargeTiles4x(const uint8_t *bgra, uint32_t width, uint32_t height, bool w
 	const bool network = s_aiUpscaling.enabled;
 	// (textures being made in the background step aside: a map is loading)
 	FamUpscale::allowFullSpeed();
-	if (!FamUpscale::enlarge4x(rgba.data(), width, height, wrap, network, s_aiUpscaling.strength, out, std::max(1u, std::thread::hardware_concurrency())))
+	bool cached = false;
+	if (!FamUpscale::enlarge4x(rgba.data(), width, height, wrap, network, s_aiUpscaling.strength, out, std::max(1u, std::thread::hardware_concurrency()), true, &cached))
 		return false;
 	for (size_t i = 0; i < out.size(); i += 4)
 		std::swap(out[i], out[i + 2]);
 	FamUpscale::log("%s tiles %ux%u: four times the size, %s, %.2f s", wrap ? "ground" : "tree", width, height,
-		network ? "by the network" : "smoothly (AI upscaling is off or not ready)",
+		cached ? "from the cache" : network ? "by the network" : "smoothly (AI upscaling is off or not ready)",
 		std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 	return true;
 }

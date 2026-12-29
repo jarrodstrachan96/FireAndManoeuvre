@@ -315,6 +315,7 @@ const char *meaning(DWORD code)
 	case 0xC0000142: return "a file that it needs did not start (.dll)";
 	case 0xE06D7363: return "an error that nobody dealt with";
 	case 0xE0FAD001: return "it found that it cannot go on";
+	case 0xCFFFFFFF: return "it stood still and no longer answered, so Windows closed it (a freeze, not a crash)";
 	case 1: return "it was ended from outside, or gave up without saying why";
 	default: return "for a reason that has no name here";
 	}

@@ -57,6 +57,44 @@ std::mutex s_loadMutex;
 NetworkRunner *s_gpuRunner = nullptr;
 std::mutex s_runnerMutex;
 
+int64_t nowMs()
+{
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::atomic<int64_t> s_fullSpeedUntil{ 0 }; // steady clock, milliseconds
+
+bool isFullSpeed()
+{
+	return nowMs() < s_fullSpeedUntil.load();
+}
+
+// GeneralsX @bugfix Jarrod Strachan 29/12/2026 The game's own thread stands still while it has tiles enlarged. Each of its
+// pictures used to wait for a whole piece of background work, made at a tenth of the card's speed so as not to disturb the
+// very game that was waiting: half a minute a picture on an old card, until the player gave up. Now the piece under way is
+// finished at full speed, and no other is begun until the game has what it asked for.
+std::atomic<int> s_standing{ 0 };
+std::atomic<int64_t> s_stoodUntil{ 0 };
+constexpr int64_t kStandingGap = 300; // milliseconds: its pictures come one after another
+
+struct Standing
+{
+	Standing() { s_standing.fetch_add(1); }
+	~Standing()
+	{
+		s_stoodUntil.store(nowMs());
+		s_standing.fetch_sub(1);
+	}
+	Standing(const Standing &) = delete;
+	Standing &operator=(const Standing &) = delete;
+};
+
+void letTheGameGoFirst()
+{
+	while (s_standing.load() > 0 || nowMs() - s_stoodUntil.load() < kStandingGap)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
 template <typename T>
 bool readValue(FILE *f, T &v)
 {
@@ -404,6 +442,8 @@ bool upscale2x(const uint8_t *rgba, uint32_t w, uint32_t h, std::vector<uint8_t>
 				for (uint32_t x = 0; x < rw; ++x)
 					for (int c = 0; c < 3; ++c)
 						rgb[(size_t(y) * rw + x) * 3 + c] = rgba[(size_t(ry0 + y) * w + rx0 + x) * 4 + c];
+			if (fullSpeed)
+				letTheGameGoFirst();
 			const bool fast = !fullSpeed || fullSpeed();
 			threads = fast ? allThreads : std::min(allThreads, 2u);
 			bool ok = gpu && gpu(s_model, rgb.data(), rw, rh, out48, !fast);
@@ -518,14 +558,9 @@ void cubic4x(const std::vector<int16_t> &in, uint32_t w, uint32_t h, bool wrap, 
 	});
 }
 
-} // namespace
-
-bool enlarge4x(const uint8_t *rgba, uint32_t w, uint32_t h, bool wrap, bool useNetwork, float strength,
+bool makeLarger(const uint8_t *rgba, uint32_t w, uint32_t h, bool wrap, bool useNetwork, float strength,
 	std::vector<uint8_t> &out, unsigned threads, bool useGpu)
 {
-	if (!rgba || w == 0 || h == 0 || w > 2048 || h > 2048)
-		return false;
-	threads = std::max(1u, threads);
 	const uint32_t W4 = w * 4, H4 = h * 4;
 	const size_t n = size_t(w) * h, N = n * 16;
 	const int32_t k = int32_t(std::lround(std::clamp(strength, 0.0f, 2.0f) * 256.0f));
@@ -613,9 +648,6 @@ bool enlarge4x(const uint8_t *rgba, uint32_t w, uint32_t h, bool wrap, bool useN
 	}
 	return true;
 }
-
-namespace
-{
 
 // Box blur (radius r, edges repeated), whole numbers: out = round(mean). Each sum is the one before with the next number
 // put in and the last taken out.
@@ -741,10 +773,10 @@ Queue &queue()
 	return *q;
 }
 
-std::string cachePath(const std::string &dir, uint64_t key)
+std::string cachePath(const std::string &dir, uint64_t key, const char *kind = ".famtex")
 {
 	char name[40];
-	std::snprintf(name, sizeof(name), "%016llx.famtex", static_cast<unsigned long long>(key));
+	std::snprintf(name, sizeof(name), "%016llx%s", static_cast<unsigned long long>(key), kind);
 	return dir + "/" + name;
 }
 
@@ -804,6 +836,44 @@ bool readCache(const std::string &dir, Job &job)
 		job.maps.clear();
 	}
 	return ok;
+}
+
+// Enlarged ground and tree tiles. File: "FAMTILE1", key, stored size, then the RGBA, zlib-compressed when that is below its
+// full size.
+constexpr char kTilesMagic[9] = "FAMTILE1";
+
+bool readTiles(const std::string &path, uint64_t key, size_t raw, std::vector<uint8_t> &out)
+{
+	FILE *f = std::fopen(path.c_str(), "rb");
+	if (!f)
+		return false;
+	char magic[8];
+	uint64_t have = 0;
+	uint32_t size = 0;
+	std::vector<uint8_t> data;
+	const bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, kTilesMagic, 8) == 0 && readValue(f, have) && have == key &&
+		readValue(f, size) && size > 0 && size <= raw && readArray(f, data, size);
+	std::fclose(f);
+	return ok && unpack(data, raw, out);
+}
+
+void writeTiles(const std::string &dir, const std::string &path, uint64_t key, const std::vector<uint8_t> &tiles)
+{
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	const std::vector<uint8_t> data = pack(tiles);
+	const uint32_t size = static_cast<uint32_t>(data.size());
+	const std::string temp = path + ".part";
+	FILE *f = std::fopen(temp.c_str(), "wb");
+	if (!f)
+		return;
+	bool ok = std::fwrite(kTilesMagic, 1, 8, f) == 8 && std::fwrite(&key, 8, 1, f) == 1 && std::fwrite(&size, 4, 1, f) == 1 &&
+		std::fwrite(data.data(), 1, data.size(), f) == data.size();
+	ok = (std::fclose(f) == 0) && ok;
+	if (ok)
+		std::filesystem::rename(temp, path, ec);
+	else
+		std::filesystem::remove(temp, ec);
 }
 
 // All the levels of an RGBA8 image, each the 2x2 averages of the one before (edges repeated for
@@ -938,13 +1008,6 @@ void famUpscaleLogPrepared(const Job &job, bool wasCached)
 		wasCached ? "already cached, " : "", job.seconds, job.gpuTiles, job.cpuTiles);
 }
 
-std::atomic<int64_t> s_fullSpeedUntil{ 0 }; // steady clock, milliseconds
-
-int64_t nowMs()
-{
-	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
 void lowerPriority(bool waitedFor = false)
 {
 	// Background work: below the game's own threads (threads started from here inherit it), unless
@@ -1057,11 +1120,6 @@ void Queue::reader()
 			giveUp(q, *job, e.what());
 		}
 	}
-}
-
-bool isFullSpeed()
-{
-	return nowMs() < s_fullSpeedUntil.load();
 }
 
 // The processor's part of one made ahead of use: the maps, compression, writing. Nothing is kept.
@@ -1192,6 +1250,53 @@ void Queue::maker(bool second)
 void allowFullSpeed()
 {
 	s_fullSpeedUntil.store(nowMs() + 1000);
+}
+
+bool inAHurry()
+{
+	return s_standing.load() > 0 || isFullSpeed();
+}
+
+// GeneralsX @bugfix Jarrod Strachan 29/12/2026 Kept on disk like the other textures. The game asks for every tree on the map
+// again whenever a new kind of tree comes up, in the middle of a match too, and for the ground each time a map is loaded.
+bool enlarge4x(const uint8_t *rgba, uint32_t w, uint32_t h, bool wrap, bool useNetwork, float strength,
+	std::vector<uint8_t> &out, unsigned threads, bool useGpu, bool *fromCache)
+{
+	if (fromCache)
+		*fromCache = false;
+	if (!rgba || w == 0 || h == 0 || w > 2048 || h > 2048)
+		return false;
+	threads = std::max(1u, threads);
+	std::string dir;
+	if (useNetwork && s_model.loaded)
+	{
+		Queue &q = queue();
+		const std::lock_guard<std::mutex> lock(q.mutex);
+		dir = q.cacheDir;
+	}
+	std::string path;
+	uint64_t key = 0;
+	const size_t raw = size_t(w) * h * 64;
+	if (!dir.empty())
+	{
+		const uint32_t how[4] = { w, h, wrap ? 1u : 0u, static_cast<uint32_t>(std::lround(std::clamp(strength, 0.0f, 2.0f) * 256.0f)) };
+		key = hashBytes(rgba, size_t(w) * h * 4, hashBytes(how, sizeof(how), s_model.id));
+		path = cachePath(dir, key, ".famtiles");
+		if (readTiles(path, key, raw, out))
+		{
+			if (fromCache)
+				*fromCache = true;
+			return true;
+		}
+	}
+	{
+		const Standing standing;
+		if (!makeLarger(rgba, w, h, wrap, useNetwork, strength, out, threads, useGpu))
+			return false;
+	}
+	if (!path.empty())
+		writeTiles(dir, path, key, out);
+	return true;
 }
 
 void setCacheDirectory(const std::string &directory)

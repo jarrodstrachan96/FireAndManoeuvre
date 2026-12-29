@@ -1,6 +1,11 @@
 #include "GraphicsDriver/FamUpscaler.h"
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace GeneralsX::Graphics;
@@ -56,4 +61,78 @@ TEST(TileEnlargementTest, RepeatingTexturesHaveNoSeam)
 		for (uint32_t X = 0; X < 64; ++X)
 			for (int c = 0; c < 4; ++c)
 				ASSERT_EQ(a[(Y * 64 + X) * 4 + c], b[(((Y + 20) % 64) * 64 + (X + 12) % 64) * 4 + c]);
+}
+
+// (Last in this file: it loads the network, which the tests above do without.)
+TEST(TileEnlargementTest, TheGameIsNotKeptWaiting)
+{
+	namespace fs = std::filesystem;
+	using Clock = std::chrono::steady_clock;
+	const fs::path model = fs::path(__FILE__).parent_path() / "../../../../../assets/upscaler/FamUpscaler.bin";
+	if (!fs::exists(model) || !FamUpscale::loadModel(model.string()))
+		GTEST_SKIP() << "no network at " << model;
+	const fs::path cache = fs::temp_directory_path() / ("fam-tiles-" + std::to_string(Clock::now().time_since_epoch().count()));
+	FamUpscale::setCacheDirectory(cache.string());
+
+	// A slow graphics card that does one thing at a time: gently a piece takes three seconds, in a hurry next to nothing.
+	static std::mutex card;
+	static std::atomic<int> background{ 0 }, asked{ 0 };
+	FamUpscale::setGpuRunner([](const FamUpscale::Model &, const int16_t *, uint32_t w, uint32_t h, std::vector<int16_t> &out48, bool gently) {
+		const std::lock_guard<std::mutex> lock(card);
+		++(gently ? background : asked);
+		for (int i = 0; gently && i < 300 && !FamUpscale::inAHurry(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		out48.assign(size_t(w) * h * 48, 0);
+		return true;
+	});
+	const auto job = FamUpscale::requestUpscale(speckle(1024, 1024, 60), 1024, 1024, 1.0f);
+	ASSERT_TRUE(job);
+	for (int i = 0; i < 500 && background.load() == 0; ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	ASSERT_GT(background.load(), 0);
+
+	const auto start = Clock::now();
+	std::vector<uint8_t> first[4], again;
+	for (int i = 0; i < 4; ++i)
+	{
+		bool cached = true;
+		ASSERT_TRUE(FamUpscale::enlarge4x(speckle(16, 16, 20 + i).data(), 16, 16, false, true, 1.0f, first[i], 2, true, &cached));
+		EXPECT_FALSE(cached);
+	}
+	EXPECT_LT(std::chrono::duration<double>(Clock::now() - start).count(), 2.0);
+
+	// Asked for again, they are only read: the same to the last bit.
+	const int before = asked.load();
+	for (int i = 0; i < 4; ++i)
+	{
+		bool cached = false;
+		ASSERT_TRUE(FamUpscale::enlarge4x(speckle(16, 16, 20 + i).data(), 16, 16, false, true, 1.0f, again, 2, true, &cached));
+		EXPECT_TRUE(cached);
+		EXPECT_EQ(again, first[i]);
+	}
+	EXPECT_EQ(asked.load(), before);
+	// Repeating or not, and another strength, are other pictures. A damaged file is made anew.
+	bool cached = true;
+	ASSERT_TRUE(FamUpscale::enlarge4x(speckle(16, 16, 20).data(), 16, 16, true, true, 1.0f, again, 2, true, &cached));
+	EXPECT_FALSE(cached);
+	ASSERT_TRUE(FamUpscale::enlarge4x(speckle(16, 16, 20).data(), 16, 16, false, true, 0.5f, again, 2, true, &cached));
+	EXPECT_FALSE(cached);
+	for (const auto &file : fs::directory_iterator(cache))
+		if (file.path().extension() == ".famtiles")
+			fs::resize_file(file.path(), 30);
+	ASSERT_TRUE(FamUpscale::enlarge4x(speckle(16, 16, 20).data(), 16, 16, false, true, 1.0f, again, 2, true, &cached));
+	EXPECT_FALSE(cached);
+	EXPECT_EQ(again, first[0]);
+
+	FamUpscale::allowFullSpeed();
+	for (int i = 0; i < 3000 && job->state.load() == 0; ++i)
+	{
+		FamUpscale::allowFullSpeed();
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	EXPECT_EQ(job->state.load(), 1);
+	FamUpscale::setGpuRunner({});
+	FamUpscale::setCacheDirectory({});
+	std::error_code ec;
+	fs::remove_all(cache, ec);
 }

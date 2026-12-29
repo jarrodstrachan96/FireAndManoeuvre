@@ -2258,8 +2258,9 @@ void MTLCommandBuffer::commit()
 		vk->barrier(t.image, t.aspect, 0u, 1u, VK_IMAGE_LAYOUT_UNDEFINED, t.rest, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0u);
 		t.blank = false;
 	}
+	const bool onScreen = static_cast<bool>(shown); // (let go by the waiting thread once the work is done)
 	g->submit(vk->c, this);
-	if (shown)
+	if (onScreen)
 		g->savePipelines(false);
 }
 

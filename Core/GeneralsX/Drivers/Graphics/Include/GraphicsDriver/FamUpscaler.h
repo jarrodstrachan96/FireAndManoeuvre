@@ -78,8 +78,10 @@ bool upscale2x(const uint8_t *rgba, uint32_t width, uint32_t height, std::vector
 // its opposite edges continue into each other (no seams). useNetwork false, or no model: a smooth
 // (Catmull-Rom) enlargement. strength: from that (0) to the network's result (1) and beyond. The
 // result shrinks back to the original either way. The same input always gives the same bytes.
+// The game stands still meanwhile, so background work makes way; what the network made is kept in the
+// cache folder (fromCache: it was there).
 bool enlarge4x(const uint8_t *rgba, uint32_t width, uint32_t height, bool wrap, bool useNetwork, float strength,
-	std::vector<uint8_t> &out, unsigned threads, bool useGpu = true);
+	std::vector<uint8_t> &out, unsigned threads, bool useGpu = true, bool *fromCache = nullptr);
 
 // Material maps for an upscaled texture (RGBA, w x h): R, G the slope of its relief (128 = flat,
 // one step = 1/16 of a brightness level per texel), B roughness (255 = fully rough), A openness
@@ -95,6 +97,9 @@ uint64_t hashBytes(const void *data, size_t size, uint64_t seed = 14695981039346
 // the last second: on a loading screen, or for "Prepare All Textures". Otherwise the game is being
 // played, and it takes a small share.
 void allowFullSpeed();
+// Somebody waits right now, for that or for enlarge4x. Asked by the graphics card's runner between
+// its short pieces: work begun gently goes on at full speed from there.
+bool inAHurry();
 struct Job
 {
 	std::vector<uint8_t> rgba;     // the texture (width x height RGBA)

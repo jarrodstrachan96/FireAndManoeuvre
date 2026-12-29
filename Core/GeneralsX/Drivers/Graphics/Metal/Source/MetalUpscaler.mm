@@ -163,7 +163,7 @@ private:
 		return have && have.length >= bytes ? have : [m_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
 	}
 
-	bool runLocked(const U::Model &m, const int16_t *rgb, uint32_t w, uint32_t h, std::vector<int16_t> &out48, bool gently)
+	bool runLocked(const U::Model &m, const int16_t *rgb, uint32_t w, uint32_t h, std::vector<int16_t> &out48, bool background)
 	{
 		if (w < 8 || h < 1 || w > 1024 || h > 1024)
 			return false;
@@ -188,6 +188,7 @@ private:
 			// later (waiting behind the game's frames included), so the share taken stays at a
 			// tenth on a slower card too.
 			constexpr double kFullSlice = 4.0e9, kGentleMs = 1.5, kGentleShare = 0.1;
+			bool gently = background && !U::inAHurry();
 			auto lastSent = std::chrono::steady_clock::now();
 			std::deque<id<MTLCommandBuffer>> flying;
 			auto waitOne = [&]() -> bool {
@@ -219,6 +220,7 @@ private:
 				[cb commit];
 				flying.push_back(cb);
 				cb = nil;
+				gently = background && !U::inAHurry();
 				bool ok = true;
 				while (ok && flying.size() > (gently ? 0u : 2u))
 					ok = waitOne();

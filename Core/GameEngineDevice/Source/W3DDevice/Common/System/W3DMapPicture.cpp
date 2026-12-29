@@ -31,6 +31,7 @@
 #include "W3DDevice/Common/W3DRadar.h"
 #include "W3DDevice/GameClient/TileData.h"
 #include "W3DDevice/GameClient/WorldHeightMap.h"
+#include "GraphicsDriver/PostFX.h"
 #include "WW3D2/ddsfile.h"
 #include "WW3D2/texture.h"
 
@@ -723,6 +724,9 @@ void show( Image *image, std::vector<uint32_t> pixels, Int size, Int levels )
 			halve( pixels, size >> ( level - 1 ) );
 		W3DRadar::fillTexture( texture, pixels, size >> level, size >> level, level );
 	}
+	// GeneralsX @performance Jarrod Strachan 29/12/2026 It is painted as large as it is ever shown. Enlarging it as well kept
+	// an old graphics card busy for ten minutes and more, with the match's own textures waiting behind it.
+	GeneralsX::Graphics::keepTextureSize( texture->Peek_D3D_Texture() );
 	TextureClass *before = static_cast<TextureClass *>( const_cast<void *>( image->getRawTextureData() ) );
 	image->setRawTextureData( texture );
 	image->setTextureWidth( size );
